@@ -1,0 +1,239 @@
+//! Lines and labels drawn over the world: roads, viewpoints of agents, fresh edits, object numbers.
+
+use glam::Vec3;
+
+use crate::model::{World, now};
+use crate::render::{Camera, Flat, Line, Picture, View};
+use crate::session::Agent;
+
+fn line(a: Vec3, b: Vec3, color: [f32; 4], pixels: f32) -> Line {
+    Line {
+        a: a.into(),
+        b: b.into(),
+        color,
+        pixels,
+    }
+}
+
+/// AI roads: blue for one direction, green for two, with arrows and node marks.
+pub fn roads(
+    world: &World,
+    around: Vec3,
+    radius: f32,
+    lines: &mut Vec<Line>,
+    flats: &mut Vec<Flat>,
+) {
+    for o in world.objects.values().filter(|o| o.nodes.len() > 1) {
+        let (c, r) = world.sphere(o);
+        if (c - around).truncate().length() > r + radius {
+            continue;
+        }
+        let one_way = o.field("oneWay").is_some_and(|v| v.as_bool() == Some(true));
+        let color = if one_way {
+            [0.05, 0.35, 1.0, 0.45]
+        } else {
+            [0.05, 0.8, 0.25, 0.45]
+        };
+        let edge = [color[0], color[1], color[2], 0.95];
+        let p: Vec<Vec3> = o
+            .nodes
+            .iter()
+            .map(|n| Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32 + 0.12))
+            .collect();
+        let side = |i: usize| {
+            let d = p[(i + 1).min(p.len() - 1)] - p[i.saturating_sub(1)];
+            Vec3::new(d.y, -d.x, 0.0).normalize_or_zero() * o.nodes[i][3] as f32 / 2.0
+        };
+        let mut since_arrow = 8.0;
+        for i in 0..p.len() - 1 {
+            let (l0, r0, l1, r1) = (
+                p[i] - side(i),
+                p[i] + side(i),
+                p[i + 1] - side(i + 1),
+                p[i + 1] + side(i + 1),
+            );
+            flats.extend([l0, r0, r1, l0, r1, l1].map(|v| Flat {
+                pos: v.into(),
+                color,
+            }));
+            lines.push(line(l0, l1, edge, 1.5));
+            lines.push(line(r0, r1, edge, 1.5));
+            lines.push(line(l0, r0, [1.0, 1.0, 1.0, 0.8], 1.5));
+            let d = p[i + 1] - p[i];
+            since_arrow += d.length();
+            if one_way && since_arrow > 14.0 {
+                since_arrow = 0.0;
+                let (tip, f) = ((p[i] + p[i + 1]) / 2.0, d.normalize_or_zero());
+                let s = Vec3::new(f.y, -f.x, 0.0);
+                for w in [s, -s] {
+                    lines.push(line(
+                        tip + f * 0.8,
+                        tip - f * 0.4 + w * 0.7,
+                        [1.0, 1.0, 1.0, 1.0],
+                        3.0,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// A camera outline for every agent, so that you can see what each one is looking at.
+pub fn viewpoints(agents: &[Agent], lines: &mut Vec<Line>) {
+    for a in agents {
+        let fade = 1.0 - (a.last.elapsed().as_secs_f32() / 600.0).min(1.0) * 0.7;
+        let color = [a.color[0], a.color[1], a.color[2], fade];
+        if let Some(s) = &a.seen {
+            let (right, up, forward) = s.camera.axes();
+            let (corners, eye) = match s.camera.flat {
+                Some(h) => {
+                    let (w, h) = (right * h * s.aspect / 2.0, up * h / 2.0);
+                    let c = s.camera.at + Vec3::Z * 1.0;
+                    ([c - w - h, c + w - h, c + w + h, c - w + h], None)
+                }
+                None => {
+                    let far = 7.0;
+                    let t = (s.camera.fov.to_radians() / 2.0).tan() * far;
+                    let c = s.camera.eye + forward * far;
+                    let (w, h) = (right * t * s.aspect, up * t);
+                    (
+                        [c - w - h, c + w - h, c + w + h, c - w + h],
+                        Some(s.camera.eye),
+                    )
+                }
+            };
+            for i in 0..4 {
+                lines.push(line(corners[i], corners[(i + 1) % 4], color, 3.0));
+                if let Some(eye) = eye {
+                    lines.push(line(eye, corners[i], color, 2.0));
+                }
+            }
+        }
+        if let Some(f) = a.focus {
+            // Seen from far away, where the outline is only a dot.
+            lines.push(line(
+                f,
+                f + Vec3::Z * 60.0,
+                [color[0], color[1], color[2], fade * 0.6],
+                3.0,
+            ));
+        }
+    }
+}
+
+/// Boxes around what was edited in the last `seconds`.
+pub fn fresh_edits(world: &World, agents: &[Agent], seconds: u64, lines: &mut Vec<Line>) {
+    let since = now().saturating_sub(seconds);
+    let mut left = 400;
+    for c in world.history.iter().rev().take_while(|c| c.at >= since) {
+        let Some(color) = agents.iter().find(|a| *a.name == *c.by).map(|a| a.color) else {
+            continue;
+        };
+        let age = now().saturating_sub(c.at) as f32 / seconds as f32;
+        let color = [color[0], color[1], color[2], 1.0 - age * 0.8];
+        for o in c
+            .objects
+            .iter()
+            .filter_map(|(_, before, after)| after.as_ref().or(before.as_ref()))
+        {
+            left -= 1;
+            if left == 0 {
+                return;
+            }
+            let (min, max) = match world.shape_of(o) {
+                Some(s) => (s.min - 0.05, s.max + 0.05),
+                None => (Vec3::splat(-0.5), Vec3::splat(0.5)),
+            };
+            let xf = o.transform();
+            let corner = |i: usize| {
+                let pick = |bit: usize, a: f32, b: f32| if i & bit == 0 { a } else { b };
+                xf.transform_point3(Vec3::new(
+                    pick(1, min.x, max.x),
+                    pick(2, min.y, max.y),
+                    pick(4, min.z, max.z),
+                ))
+            };
+            for i in 0..8 {
+                for bit in [1, 2, 4] {
+                    if i & bit == 0 {
+                        lines.push(line(corner(i), corner(i | bit), color, 2.0));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Numbers of the nearest objects, as (text, x, y).
+pub fn numbers(world: &World, view: &View, most: usize) -> Vec<(String, f32, f32)> {
+    let (w, h) = (view.width as f32, view.height as f32);
+    let mut found: Vec<(f32, String, f32, f32)> = world
+        .objects
+        .values()
+        .filter(|o| o.shape.is_some())
+        .filter_map(|o| {
+            let (c, r) = world.sphere(o);
+            // Large pieces of ground and buildings have their middle nowhere near what you see of them.
+            if r > 25.0 {
+                return None;
+            }
+            let (x, y, depth) = view.camera.project(c, w, h)?;
+            (x > 0.0 && y > 0.0 && x < w && y < h && (depth < 120.0 || view.camera.flat.is_some()))
+                .then(|| (depth, o.id.to_string(), x, y))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<(String, f32, f32)> = vec![];
+    for (_, text, x, y) in found {
+        if out.len() == most {
+            break;
+        }
+        if out
+            .iter()
+            .all(|(_, a, b)| (a - x).abs() > 56.0 || (b - y).abs() > 16.0)
+        {
+            out.push((text, x, y));
+        }
+    }
+    out
+}
+
+/// Writes small text into a picture, on a dark ground.
+pub fn write(picture: &mut Picture, text: &str, x: f32, y: f32, color: [u8; 3]) {
+    use font8x8::UnicodeFonts;
+    let (w, h) = (picture.width as i32, picture.height as i32);
+    let width = text.chars().count() as i32 * 8;
+    let (left, top) = (x as i32 - width / 2, y as i32 - 4);
+    let mut put = |x: i32, y: i32, c: [u8; 3], keep: u32| {
+        if x >= 0 && y >= 0 && x < w && y < h {
+            let at = ((y * w + x) * 4) as usize;
+            for (k, c) in [c[2], c[1], c[0]].into_iter().enumerate() {
+                let old = picture.pixels[at + k] as u32;
+                picture.pixels[at + k] = ((old * keep + c as u32 * (256 - keep)) >> 8) as u8;
+            }
+        }
+    };
+    for y in top - 2..top + 10 {
+        for x in left - 3..left + width + 3 {
+            put(x, y, [0, 0, 0], 90);
+        }
+    }
+    for (i, ch) in text.chars().enumerate() {
+        let Some(rows) = font8x8::BASIC_FONTS.get(ch) else {
+            continue;
+        };
+        for (r, bits) in rows.iter().enumerate() {
+            for b in (0..8).filter(|b| bits >> b & 1 == 1) {
+                put(left + i as i32 * 8 + b, top + r as i32, color, 0);
+            }
+        }
+    }
+}
+
+/// Where the roads around a camera matter.
+pub fn center_of(camera: &Camera) -> (Vec3, f32) {
+    match camera.flat {
+        Some(h) => (camera.at, h),
+        None => (camera.eye, 500.0),
+    }
+}
