@@ -2,6 +2,7 @@
 
 use glam::Vec3;
 
+use crate::labels::{Label, Place};
 use crate::model::{World, now};
 use crate::render::{Camera, Flat, Line, Picture, View};
 use crate::session::Agent;
@@ -164,6 +165,86 @@ pub fn fresh_edits(world: &World, agents: &[Agent], seconds: u64, lines: &mut Ve
     }
 }
 
+pub const LABEL: [f32; 3] = [1.0, 0.55, 0.05];
+
+/// Outlines of the labelled streets, areas and spots.
+pub fn labelled(labels: &[Label], lines: &mut Vec<Line>) {
+    let color = [LABEL[0], LABEL[1], LABEL[2], 0.95];
+    let up = |p: [f32; 3]| Vec3::from(p) + Vec3::Z * 0.3;
+    for l in labels {
+        match &l.place {
+            Place::Street { lines: along, .. } => {
+                for s in along.iter().flat_map(|a| a.windows(2)) {
+                    lines.push(line(up(s[0]), up(s[1]), color, 4.0));
+                }
+            }
+            Place::Area { around } => {
+                let next = around.iter().cycle().skip(1);
+                for (a, b) in around.iter().zip(next) {
+                    lines.push(line(up(*a), up(*b), color, 3.0));
+                }
+            }
+            Place::Spot { at, radius } => {
+                let on = |i: usize| {
+                    let (s, c) = (i as f32 / 24.0 * std::f32::consts::TAU).sin_cos();
+                    up(*at) + Vec3::new(c, s, 0.0) * *radius
+                };
+                for i in 0..24 {
+                    lines.push(line(on(i), on(i + 1), color, 2.0));
+                }
+            }
+        }
+    }
+}
+
+/// An area while it is drawn: what is not closed yet is paler.
+pub fn drawing(corners: &[[f32; 3]], closed: bool, lines: &mut Vec<Line>) {
+    let next = corners.iter().cycle().skip(1);
+    for (i, (a, b)) in corners.iter().zip(next).enumerate() {
+        let open = i + 1 == corners.len() && !closed;
+        let color = [LABEL[0], LABEL[1], LABEL[2], if open { 0.35 } else { 1.0 }];
+        let up = |p: &[f32; 3]| Vec3::from(*p) + Vec3::Z * 0.3;
+        lines.push(line(up(a), up(b), color, 3.0));
+    }
+}
+
+/// Where to write the names of the labels that are in view, as (name, x, y): the nearest first, none over another.
+pub fn names(
+    labels: &[Label],
+    camera: &Camera,
+    (width, height): (f32, f32),
+    most: usize,
+) -> Vec<(String, f32, f32)> {
+    let mut found: Vec<(f32, &str, f32, f32)> = labels
+        .iter()
+        .filter_map(|l| {
+            let (x, y, depth) = camera.project(l.middle() + Vec3::Z * 2.0, width, height)?;
+            let seen = x > 0.0 && y > 0.0 && x < width && y < height;
+            (seen && (depth < 800.0 || camera.flat.is_some())).then_some((
+                depth,
+                l.name.as_str(),
+                x,
+                y,
+            ))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<(String, f32, f32)> = vec![];
+    for (_, name, x, y) in found {
+        if out.len() == most {
+            break;
+        }
+        let long = name.chars().count();
+        if out.iter().all(|(other, a, b)| {
+            let apart = (long + other.chars().count()) as f32 * 4.0 + 8.0;
+            (a - x).abs() > apart || (b - y).abs() > 18.0
+        }) {
+            out.push((name.to_owned(), x, y));
+        }
+    }
+    out
+}
+
 /// Numbers of the nearest objects, as (text, x, y).
 pub fn numbers(world: &World, view: &View, most: usize) -> Vec<(String, f32, f32)> {
     let (w, h) = (view.width as f32, view.height as f32);
@@ -219,7 +300,8 @@ pub fn write(picture: &mut Picture, text: &str, x: f32, y: f32, color: [u8; 3]) 
         }
     }
     for (i, ch) in text.chars().enumerate() {
-        let Some(rows) = font8x8::BASIC_FONTS.get(ch) else {
+        let rows = font8x8::BASIC_FONTS.get(ch);
+        let Some(rows) = rows.or_else(|| font8x8::LATIN_FONTS.get(ch)) else {
             continue;
         };
         for (r, bits) in rows.iter().enumerate() {

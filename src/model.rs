@@ -867,19 +867,41 @@ impl World {
             .sum()
     }
 
-    /// `/levels/<level>/a/b` -> `a/b`; None for files of the game itself.
+    /// `/levels/<level>/a/b` -> `a/b`; None for files of the game itself, and for anything that leads out of the level:
+    /// materials come from agents, and what they name is read from disk.
     pub fn local_path<'a>(&self, path: &'a str) -> Option<&'a str> {
         let rest = path.trim_start_matches('/');
-        match rest.strip_prefix("levels/") {
-            Some(rest) => rest.strip_prefix(self.level.as_str())?.strip_prefix('/'),
-            None => (!path.starts_with('/')).then_some(path),
-        }
+        let local = match rest.strip_prefix("levels/") {
+            Some(rest) => rest.strip_prefix(self.level.as_str())?.strip_prefix('/')?,
+            None => (!path.starts_with('/')).then_some(path)?,
+        };
+        let out = local.starts_with('/') || local.split('/').any(|p| p == "..");
+        (!out).then_some(local)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_of_the_level_never_leads_out_of_it() {
+        let w = World {
+            level: "l".into(),
+            ..Default::default()
+        };
+        assert_eq!(w.local_path("/levels/l/art/a.png"), Some("art/a.png"));
+        assert_eq!(w.local_path("art/a.png"), Some("art/a.png"));
+        for out in [
+            "/levels/l/../../secret.png",
+            "/levels/l//etc/secret.png",
+            "../secret.png",
+            "art/../../secret.png",
+            "/etc/secret.png",
+        ] {
+            assert_eq!(w.local_path(out), None, "{out}");
+        }
+    }
 
     #[test]
     fn undo_keeps_no_more_old_geometry_than_allowed() {

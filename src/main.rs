@@ -1,25 +1,34 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentic_beamng_maps::{
-    desktop, level, mcp, render::Role, session::Session, store::Project, ui,
+    desktop, level,
+    library::{self, Library},
+    mcp,
+    render::Role,
+    sandbox,
+    session::Session,
+    store::Project,
+    stream, ui,
 };
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 
 const USAGE: &str = "\
 Usage: agentic-beamng-maps [command]
 
-Without a command, opens the window and starts the MCP server for agents.
+Without a command, asks which project to open; its window starts the MCP servers for agents. Projects are made there.
   --install                                add the app to the application menu, or update it
-  import <level folder> <project folder>   make a project from a BeamNG level
-  export <project folder> <level folder>   write the BeamNG level
-  serve <project folder> [port]            MCP server without a window; does not save by itself on exit.
+  export <project> <level folder> [--all-at-once]
+                                           write the BeamNG level; a map too large to load at once loads by
+                                           distance, unless --all-at-once (for tools that work on the level first)
+  stream <level folder>                    split a level that was written --all-at-once, to load by distance
+  serve <project> [port]                   MCP servers without a window; does not save by itself on exit.
                                            Stops after half an hour without requests, or 5 minutes when
                                            the program that started it is gone
 
-AGENTIC_VIDEO_MB in the environment limits the video memory, AGENTIC_PORT sets the port of the window; both for tests.";
+<project> is the name of a project, or a project folder. AGENTIC_VIDEO_MB in the environment limits the video memory, AGENTIC_PORT sets the port of the window; both for tests.";
 
 fn main() -> ExitCode {
     agentic_beamng_maps::memory::limit_pools();
@@ -41,28 +50,39 @@ fn guarded(work: impl FnOnce() -> Result<()>) -> Result<()> {
 
 /// Runs until the window is closed. A second copy ends here, before GPUI or the renderer touch the graphics card.
 fn window(session: &Arc<Session>) -> Result<()> {
-    if let Some(dir) = session.taken() {
-        bail!(
-            "{} is already open in another copy of this program; this one did not start",
-            dir.display()
-        );
+    // Projects of an earlier version move to where this one keeps them.
+    for said in session.library.migrate(&library::old_registry()) {
+        desktop::tell(&said);
+        session.say(said);
     }
-    let port = std::env::var("AGENTIC_PORT").ok();
-    let port = port.and_then(|p| p.parse().ok()).unwrap_or(mcp::PORT);
-    let server = mcp::serve(session.clone(), port)?;
+    let _only = session.library.only_window()?;
+    let reopen = session.library.take_reopen();
     if !session.ended() {
-        ui::run(session.clone(), server);
+        ui::run(session.clone(), reopen);
     }
     Ok(())
 }
 
+/// A project folder, or else the project of that name.
+fn project_dir(library: &Library, given: &str) -> Result<PathBuf> {
+    match Project::is_project(Path::new(given)) {
+        true => Ok(given.into()),
+        false => library.dir(given),
+    }
+}
+
 /// Ends by itself, so that forgotten servers do not keep memory.
-fn serve(session: &Arc<Session>, project: &Path, port: Option<&&str>) -> Result<()> {
+fn serve(session: &Arc<Session>, project: &str, port: Option<&&str>) -> Result<()> {
     const ALONE: Duration = Duration::from_secs(5 * 60);
     const LONGEST: Duration = Duration::from_secs(30 * 60);
-    session.open(project)?;
+    session.open(&project_dir(&session.library, project)?)?;
     let port = port.map_or(Ok(mcp::PORT), |p| p.parse())?;
-    println!("{}", mcp::serve(session.clone(), port)?);
+    let servers = mcp::serve(session.clone(), port)?;
+    let at = &servers.addresses;
+    println!("{}", at.admin);
+    if let Ok(remote) = &at.remote {
+        println!("{remote}");
+    }
     let parent = std::os::unix::process::parent_id();
     loop {
         std::thread::sleep(Duration::from_secs(5));
@@ -93,20 +113,29 @@ fn run(args: &[&str]) -> Result<()> {
                 return Err(e);
             }
         }
+        [sandbox::WORKER] => sandbox::worker()?,
         ["--install"] => println!("Installed {}", desktop::install()?.display()),
-        ["import", from, to] => {
-            level::import(Path::new(from), Path::new(to), &|s| println!("{s}"))?;
-            println!("done in {:.1} s", start.elapsed().as_secs_f32());
-        }
-        ["export", project, out] => {
-            let (project, world) = Project::open(Path::new(project))?;
-            let done = level::export(&world, &project.dir, Path::new(out), &world.level)?;
+        ["export", project, out, rest @ ..] if matches!(rest, [] | ["--all-at-once"]) => {
+            let dir = project_dir(&Library::standard(), project)?;
+            let (project, world) = Project::open(&dir)?;
+            let budget = rest.is_empty().then(stream::Budget::default);
+            let out = Path::new(out);
+            let done = level::export_with(&world, &project.dir, out, &world.level, budget)?;
             println!("{done:?} in {:.1} s", start.elapsed().as_secs_f32());
+        }
+        ["stream", folder] => {
+            let say = |s: String| println!("{s}");
+            let moved = stream::split(Path::new(folder), stream::Budget::default(), &say)?;
+            match moved {
+                0 => println!("The game can load all of it at once: nothing was changed"),
+                n => println!("{n} objects now load by distance"),
+            }
+            println!("in {:.1} s", start.elapsed().as_secs_f32());
         }
         ["serve", project, rest @ ..] => {
             let session = Session::start(Role::Server)?;
             desktop::end_on_signals(session.clone(), || std::process::exit(0))?;
-            let done = guarded(|| serve(&session, Path::new(project), rest.first()));
+            let done = guarded(|| serve(&session, project, rest.first()));
             desktop::end_anyway(&session)?;
             done?;
         }

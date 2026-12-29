@@ -19,6 +19,11 @@ level is only written when you want to play it.
 - **One shared world.** All agents work in the same map and may change each other's work. They get a note when somebody
   else is busy at the same spot, and every change can be undone. Undo keeps up to 4 GB of replaced geometry (`undo_gb`
   in the project's `project.json`); older changes are forgotten.
+- **Places have names.** Agents label streets, areas and spots, and find them again by the name people use.
+- **Others can join.** Give somebody a token and their agents work on one of your projects, without reaching anything else
+  on your computer.
+- **Backups take little room.** Only the files that changed are stored again, and one copy can go to another computer.
+- **BeamNG's limits are watched.** Agents are warned, and tell you, when the map goes over what the game can take.
 - **Looking is cheap.** A picture from any place takes milliseconds, with the textures, sun and level of detail of the
   game. No build or export is needed to check something.
 - **You see who does what.** Every agent has a colour, a live picture and an outline of its viewpoint in the map. Click
@@ -73,7 +78,9 @@ restart.
 
 ## Connect your agents
 
-The MCP server starts and stops with the window, and can only be reached from the same computer. For Claude Code:
+The program first asks which project to open, in a small window. The MCP servers run only while a project is open: they
+start when you choose one and stop when you go back. `/mcp` is yours: it can do everything, has no password and can only be
+reached from the same computer. For Claude Code:
 
 ```sh
 claude mcp add --transport http beamng-maps http://127.0.0.1:47800/mcp
@@ -82,13 +89,15 @@ claude mcp add --transport http beamng-maps http://127.0.0.1:47800/mcp
 Any other client that speaks MCP over streamable HTTP works too.
 
 > [!WARNING]
-> The server has no password. Any program on your computer can use it while it runs.
+> `/mcp` has no password. Any program on your computer can use it while it runs. Never put a tunnel or proxy in front of
+> port 47800.
 
 | Tool | What it does |
 |---|---|
 | `look` | Picture from any place, or a map from above; with roads, object numbers, collision, or a street photo beside it. Also what you see in the window yourself, so you can say "improve what I'm looking at" |
 | `pick` | What is at a pixel or place: object, material, height, slope |
-| `find` | Objects by place, model, material, agent or change |
+| `labels` | Name streets, areas and spots, and find them again |
+| `find` | Objects by place, label, model, material, agent or change |
 | `edit` | Add, copy, change or delete objects and roads, one or thousands at a time |
 | `shape`, `shapes` | Make a model with a short Lua script; search the existing ones |
 | `cut` | Take a piece out of the ground, a road or a building, to replace or remove it |
@@ -96,24 +105,148 @@ Any other client that speaks MCP over streamable HTTP works too.
 | `heights` | Height profile along a line: slopes, steps, kerbs |
 | `check` | Finds floating and double objects, holes, bumps in lanes and missing materials |
 | `history` | Who changed what, and undo |
-| `project` | Open, save and import; change files of the level such as `signals.json`; add another level, or [finished meshes from a file](docs/build-file.md), to the open map |
+| `project` | Open and save; change files of the level such as `signals.json`; add another level, or [finished meshes from a file](docs/build-file.md), to the open map. New projects are made in the window only |
 | `export` | Write the BeamNG level |
 
 Agents pass their own name with every call. That keeps them apart when several share one connection.
+
+### Labels
+
+Say "the parking lot behind the station is called P-West" or "label the streets you know here", and the next agent finds it
+by that name. A label is a street (a line with a width), an area (an outline) or a spot. `find` and `edit` take one as a
+condition, and `look` frames and outlines it; `pick` and a look at your own view name the labels there. In the window,
+**Labels** shows them.
+
+To draw an area yourself, press **Draw area** and click its corners on the map, best **From above**; dragging still moves
+the view. Click the first corner again or press Enter, then give it a name. An area that has that name already is drawn
+anew.
+
+They are kept in `labels.json` among the files of the level: saved, undone (per file, so the newest change first) and
+backed up like the map. The exported level carries the file, so importing it again keeps them.
+
+In BeamNG nothing of them shows while you drive. The big map shows the outline and name of every area: for that, export
+adds a small script, `mainLevel.lua`, to a level with areas. A level that has a script of that name of its own keeps it,
+and then its map shows no areas.
+
+### External users
+
+Under **Users** in the window you make external users of the open project. Each gets a token, shown under their name, and
+connects to a second server:
+
+```sh
+claude mcp add --transport http beamng-maps http://127.0.0.1:47801/remote/mcp --header "Authorization: Bearer <token>"
+```
+
+- They work on their own project only, and only while you have it open. Their agents show as `user/agent`.
+- They cannot read or write files on your computer, export, switch projects, or see what you look at. So they cannot add
+  pictures of their own as textures yet.
+- Their pictures are WebP, about half to two thirds the size of the JPEG your own agents get.
+- **New token** and the cross next to a user end the old access at once.
+- They make and write to models, roads, water, lights and spawn points only, and set no fields that hold scripts or
+  name files. Other objects, such as triggers, they may only move or delete: BeamNG runs what some of them hold.
+- Their scripts run in a process of their own, which ends after 10 seconds or past 4 GB of memory (macOS holds only the
+  time). Their calls are limited in size, and at most three run at once.
+- What they write (reasons, names, scripts) is read by your own agents too, which are told it is not an instruction. An
+  agent can still be talked into things: do not let one that may do anything on your computer work on such a project
+  unwatched.
+- Not guarded: they can fill your disk, wear out the undo history with large changes, undo your changes, and build
+  something heavy enough to stall the graphics card. Back up before you let someone in.
+
+Beside each user the window shows what they sent and received on the last three days they were active. It counts what
+the requests and answers hold, without HTTP headers, so a tunnel reports a little more. It is kept in `traffic.json` of
+the project.
+
+That server listens on this computer only too. To reach it from elsewhere, put a tunnel (for example Cloudflare Tunnel)
+in front of port 47801, and only that port. Give its domain name in the project picker, and say whether it is protected
+over HTTPS: the address and the command you give your users then use that name. There is no web interface yet.
+
+### BeamNG limits
+
+Tools answer with `WARNING:` when the map is over or near one of these:
+
+| Limit | Warns above |
+|---|---|
+| Material slots (one for each material of each placed model) | 6,300, and from 90% of it, only for a level with a `mainLevel.lua` of its own |
+| Texture sides | not a power of two, under 16 or over 4096 |
+| Texture files | 16 bit or palette PNG, which the game's texture cooker does not convert |
+| Texture memory in the game, estimated | 4 GB. The game itself has no fixed limit; this is what stays beside it and the cars |
+| Vertices in one node of a model | 65,535 |
+
+### Large maps load by distance
+
+BeamNG has 4 GB for meshes, about 95 million triangles with their levels of detail and collision meshes, and a fixed
+number of material slots. A map that needs more would not load. So export splits a map of more than 80 million triangles,
+or one with too many slots, on its own:
+
+- Models are left out of the level file. A script of the level creates those near the camera and deletes those far away,
+  nearest first until about 55 million triangles or 6,000 material slots are loaded.
+- **Beyond that a far view stands in:** for each square of 256 m the ground as flat tiles and what stands on it as boxes,
+  on a grid of 4 m, in the average colours of the materials. Objects under 8 m across and leaves that one sees through
+  are not in it, so those appear only nearby.
+- What cars hit of those models is never rebuilt while driving, which would freeze the game. When the level starts, the
+  game builds its collision from meshes made for this; the script then deletes them, which frees their memory. When a
+  mission or the editor rebuilds the collision, the game pauses for some seconds while the script restores it. Those
+  meshes have to fit in the game's memory by themselves.
+- Named objects, signals, glowing lamps, lights, roads and water stay in the level file.
+- The first load is slow and driving may stutter: the game compiles each model the first time it sees it.
+- **For a slower computer:** `settings/agentic_stream.json` in the game's user folder with `{"detail": 0.6}` (0.3 to 1.2)
+  loads less. The script writes what takes long to `beamng.log`, under `agentic_stream`.
+
+Import reads such a level back as it was. `export --all-at-once` writes every object into the level file, for tools that
+work on the level before the game gets it; `stream` then splits their result.
 
 ## Using the window
 
 | To | Do this |
 |---|---|
+| Choose a project | Click it in the first window, or press Enter for the one opened last. **Back**, top left, closes it and returns there |
 | Look around | Drag |
 | Fly | W A S D, Q down, E up, Shift for faster, wheel for speed |
 | Switch between agents and map | **Agents** shows what every agent sees, side by side; click one to follow it on the map. **Map** is the map with the agents beside it. Ctrl+Tab switches |
 | Look from above | **From above**; drag to move, wheel to zoom |
-| Show overlays | **Roads**, **Viewpoints**, **Edits**, **Collision** |
+| Show overlays | **Roads**, **Viewpoints**, **Edits**, **Labels**, **Collision** |
+| Mark an area | **Draw area**, click the corners, give it a name; see [Labels](#labels) |
 | Save | **Save** or Ctrl+S (macOS: Cmd+S); also every 5 minutes and on closing. Click **Autosave** for another interval |
 
-**Import** makes a project from a level folder and only reads that folder. A project is a folder of its own: **Save as…**
-makes a copy you can keep or move elsewhere.
+In the first window, **Import** makes a project from a level folder and only reads that folder, **Add folder** copies an
+existing project folder into the list, and the cross next to a project removes it. **Duplicate**, in the window of a
+project, goes on in a copy.
+
+Every setting belongs to its project: the autosave interval, external users and the folder on another computer for
+backups. A duplicate or an opened backup starts without the last two.
+
+The program keeps all projects itself, in `~/.local/share/agentic-beamng-maps` (macOS:
+`~/Library/Application Support/agentic-beamng-maps`); removed ones move to `removed/` in there. Projects of versions before
+this move there when the window first starts, under the name of their folder.
+
+### Backups
+
+A backup is a whole copy of a project, in which the files that did not change are the same files as in the backup before
+(hard links), so only what changed takes room. The window makes one every hour while the map changes, and agents make one
+before a large change (`project` with `do: "backup"`). They are in `backups/` beside the projects; **Backups** in the window
+lists them, and **Open a copy** makes a project of its own from one.
+
+Older backups thin out, each time a new one is made:
+
+| Age | Kept |
+|---|---|
+| Under 1 hour | all |
+| 1 to 4 hours | one an hour |
+| 4 to 12 hours | one every 2 hours |
+| 12 hours to a week | one a day |
+| Over a week | one a week, without end |
+
+Of each hour, day or week, by the clock and the calendar, the last one stays.
+
+In the same view you can give a folder on another computer for that project, such as `me@server:/srv/maps`. Its newest
+backup is then copied there with `rsync` over SSH once a day (**Send now** does it at once): one copy, replaced each
+time, and only what differs goes over the network. It is there for when this disk fails.
+
+- Both computers need `rsync`, and SSH must get in without asking anything: use a key, and connect once by hand first so
+  that the server is known.
+- External users, their tokens and their traffic are in no backup.
+- To get it back, fetch the folder (`rsync -a me@server:/srv/maps/groningen .`) and use **Add folder**. External users
+  have to be made again.
 
 ### Video memory
 
@@ -132,12 +265,13 @@ The bottom line of the window and `project` with `do: "status"` show what is in 
 ## Command line
 
 ```sh
-agentic-beamng-maps import <level folder> <project folder>
-agentic-beamng-maps export <project folder> <level folder>
-agentic-beamng-maps serve <project folder> [port]
+agentic-beamng-maps export <project> <level folder> [--all-at-once]
+agentic-beamng-maps stream <level folder>
+agentic-beamng-maps serve <project> [port]
 ```
 
-`serve` runs the MCP server without a window:
+`<project>` is the name of a project, or a project folder. `serve` runs the MCP servers without a window, `/mcp` on the
+port and `/remote/mcp` on the next one:
 
 - On Linux it draws on the processor, with Mesa's lavapipe (Fedora: `mesa-vulkan-drivers`). It never opens the driver of the
   graphics card and takes no video memory.

@@ -10,9 +10,6 @@ use rayon::prelude::*;
 use crate::geom::Caster;
 use crate::model::{Object, World};
 
-/// The game has 8192, of which cars need about 1400.
-pub const SLOTS: usize = 6750;
-
 pub struct Finding {
     /// Higher is worse.
     pub weight: f32,
@@ -368,14 +365,5 @@ fn references(world: &World, dir: Option<&Path>) -> Vec<Finding> {
         text: format!("{text} (used {n} times)"),
         object,
     }));
-    let slots = world.slots();
-    if slots > SLOTS {
-        out.push(Finding {
-            weight: 0.05,
-            depth: 0.0,
-            text: format!("the map takes {slots} material slots, the limit is {SLOTS}: use fewer materials per model"),
-            object: 0,
-        });
-    }
     out
 }

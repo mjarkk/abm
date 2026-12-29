@@ -12,6 +12,7 @@ use mlua::{Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, 
 
 use crate::geom::Caster;
 use crate::model::{COLLISION_DETAIL, Material, Part, Shape, Vertex, pack_normal};
+use crate::sandbox;
 
 /// The game indexes the vertices of one node with 16 bits.
 const TRIANGLES_PER_NODE: usize = 20_000;
@@ -420,6 +421,22 @@ fn color_cell(rgb: [u8; 3]) -> (u32, u32) {
     (index % COLOR_CELLS, index / COLOR_CELLS)
 }
 
+/// Where a colour is in [`palette`], as texture coordinates of a model.
+pub(crate) fn palette_uv(rgb: [u8; 3]) -> Vec2 {
+    let (x, y) = color_cell(rgb);
+    let cell = COLOR_CELLS as f32;
+    Vec2::new((x as f32 + 0.5) / cell, 1.0 - (y as f32 + 0.5) / cell)
+}
+
+/// The picture with all the colours.
+pub(crate) fn palette() -> image::RgbImage {
+    let pixels = COLOR_CELLS * 4;
+    image::RgbImage::from_fn(pixels, pixels, |x, y| {
+        let i = x / 4 + y / 4 * COLOR_CELLS;
+        image::Rgb([i >> 8, i >> 4 & 15, i & 15].map(|c| c as u8 * 17))
+    })
+}
+
 pub fn color_material(level: &str, name: &str) -> Result<(Material, image::RgbImage)> {
     let kind = COLOR_KINDS
         .iter()
@@ -431,12 +448,7 @@ pub fn color_material(level: &str, name: &str) -> Result<(Material, image::RgbIm
             "baseColorMap": format!("/levels/{level}/{COLOR_PICTURE}"), "roughnessFactor": kind.1, "metallicFactor": kind.2
         }, {}, {}, {}]
     });
-    let pixels = COLOR_CELLS * 4;
-    let picture = image::RgbImage::from_fn(pixels, pixels, |x, y| {
-        let i = x / 4 + y / 4 * COLOR_CELLS;
-        image::Rgb([i >> 8, i >> 4 & 15, i & 15].map(|c| c as u8 * 17))
-    });
-    Ok((Material::parse(name, &definition)?, picture))
+    Ok((Material::parse(name, &definition)?, palette()))
 }
 
 struct Pen {
@@ -447,6 +459,8 @@ struct Pen {
     repeat: f32,
     detail: i32,
     random: u64,
+    /// Triangles so far.
+    drawn: usize,
 }
 
 fn vertex(p: Vec3, n: Vec3, uv: Vec2) -> Vertex {
@@ -459,6 +473,10 @@ fn vertex(p: Vec3, n: Vec3, uv: Vec2) -> Vertex {
 
 impl Pen {
     fn push(&mut self, mut t: Triangle) {
+        if self.drawn >= MOST_DRAWN {
+            return;
+        }
+        self.drawn += 1;
         if let Some(uv) = self.color {
             t.iter_mut().for_each(|v| v.uv = uv.into());
         }
@@ -675,16 +693,20 @@ impl Pen {
     }
 }
 
+/// Metres from the origin of a shape to its farthest point. Far larger ones make later work explode.
+const FARTHEST: f32 = 10_000.0;
+
 fn point(t: &Table) -> mlua::Result<Vec3> {
     let v = Vec3::new(
         t.get(1)?,
         t.get(2)?,
         t.get::<Option<f32>>(3)?.unwrap_or(0.0),
     );
-    match v.is_finite() {
+    // Also false for numbers that are not finite.
+    match v.abs().max_element() <= FARTHEST && !v.is_nan() {
         true => Ok(v),
         false => Err(mlua::Error::runtime(
-            "a point holds a number that is not finite",
+            "a point lies more than 10 km from the origin of the shape",
         )),
     }
 }
@@ -701,6 +723,40 @@ fn sides(n: Option<usize>) -> usize {
     n.unwrap_or(12).clamp(3, 96)
 }
 
+pub(crate) const LONGEST_SCRIPT: Duration = Duration::from_secs(10);
+pub(crate) const TOO_LONG: &str = "the script ran longer than 10 seconds";
+/// More than a shape may have; drawing stops here before it fills the memory.
+pub(crate) const MOST_DRAWN: usize = 2_000_000;
+
+/// Scripts come from agents, also from those of external users. Lua's base library would let them read files (`dofile`,
+/// `loadfile`), run bytecode that it does not check (`load`, `string.dump`) and outlive the time limit (`__gc` runs
+/// without the hook, `pcall` swallows its error, the handler of `xpcall` runs while it is off).
+fn lock_in(lua: &Lua, start: Instant) -> mlua::Result<()> {
+    let late = lua.create_function(move |_, ()| Ok(start.elapsed() > LONGEST_SCRIPT))?;
+    lua.load(
+        r#"
+        local late, message = ...
+        local protected, metatable = pcall, setmetatable
+        local pack, unpack, raw, fail, kind = table.pack, table.unpack, rawget, error, type
+        dofile, loadfile, load, xpcall, string.dump = nil, nil, nil, nil, nil
+        print = function() end
+        local function after(r)
+            if late() then fail(message, 0) end
+            return unpack(r, 1, r.n)
+        end
+        pcall = function(...) return after(pack(protected(...))) end
+        setmetatable = function(t, m)
+            if kind(m) == "table" and raw(m, "__gc") ~= nil then fail("__gc is not available") end
+            return metatable(t, m)
+        end
+    "#,
+    )
+    .call((late, TOO_LONG))
+}
+
+/// The height of the ground below a point of the world.
+pub(crate) type Ground = Rc<dyn Fn(Vec3) -> Result<Option<f32>>>;
+
 /// Runs a script. `ground` answers in the world; `origin` is where the shape will stand.
 pub fn run_script(
     name: Arc<str>,
@@ -710,39 +766,17 @@ pub fn run_script(
     ground: Option<Arc<Caster>>,
     known_material: &dyn Fn(&str) -> bool,
 ) -> Result<Shape> {
-    let lua = Lua::new_with(
-        StdLib::MATH | StdLib::TABLE | StdLib::STRING,
-        LuaOptions::default(),
-    )
-    .map_err(|e| anyhow!("{e}"))?;
-    lua.set_memory_limit(512 << 20)
-        .map_err(|e| anyhow!("{e}"))?;
-    let start = Instant::now();
-    lua.set_hook(
-        HookTriggers::new().every_nth_instruction(50_000),
-        move |_, _| match start.elapsed() > Duration::from_secs(10) {
-            true => Err(mlua::Error::runtime(
-                "the script ran longer than 10 seconds",
-            )),
-            false => Ok(VmState::Continue),
-        },
-    )
-    .map_err(|e| anyhow!("{e}"))?;
-    let pen = Rc::new(RefCell::new(Pen {
-        mesh: Mesh::default(),
-        material: String::new(),
-        repeat: 2.0,
-        detail: SMALLEST,
-        color: None,
-        random: 0x2545_F491_4F6C_DD1D,
-    }));
-    install(&lua, &pen, params, origin, ground).map_err(|e| anyhow!("{e}"))?;
-    lua.load(script)
-        .set_name("script")
-        .exec()
-        .map_err(|e| anyhow!("{e}"))?;
-    drop(lua);
-    let mesh = std::mem::take(&mut pen.borrow_mut().mesh);
+    let below = move |from: Vec3| {
+        let hit = ground
+            .as_ref()
+            .and_then(|c| c.below(from.x, from.y, from.z, |_| true));
+        hit.map(|h| h.pos.z)
+    };
+    // The test program cannot be started as the one that runs a script; tests/sandbox.rs covers that.
+    let mesh = match cfg!(test) {
+        true => draw(script, params, origin, Rc::new(move |p| Ok(below(p))))?,
+        false => sandbox::draw(&sandbox::myself()?, script, params, origin, &below)?,
+    };
     if !mesh.triangles.keys().any(|k| k.0 != COLLISION_DETAIL) {
         bail!("the script drew nothing");
     }
@@ -754,10 +788,62 @@ pub fn run_script(
             bail!("there is no material {m}; search with the tool `materials`");
         }
     }
+    // Also what only collides: the name is written into the model file as it is.
+    let collision = mesh.triangles.keys().filter(|k| k.0 == COLLISION_DETAIL);
+    if let Some((_, m)) = collision
+        .into_iter()
+        .find(|(_, m)| !m.is_empty() && !known_material(m))
+    {
+        bail!("there is no material {m}; search with the tool `materials`");
+    }
     if mesh.count() > 1_000_000 {
         bail!("{} triangles is too many for one object", mesh.count());
     }
     Ok(mesh.into_shape(name, None, Some(script.to_owned())))
+}
+
+/// The Lua part of `run_script`. `sandbox` runs it in a process of its own.
+pub(crate) fn draw(
+    script: &str,
+    params: &serde_json::Value,
+    origin: Vec3,
+    ground: Ground,
+) -> Result<Mesh> {
+    let lua = Lua::new_with(
+        StdLib::MATH | StdLib::TABLE | StdLib::STRING,
+        LuaOptions::default(),
+    )
+    .map_err(|e| anyhow!("{e}"))?;
+    lua.set_memory_limit(512 << 20)
+        .map_err(|e| anyhow!("{e}"))?;
+    let start = Instant::now();
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(50_000),
+        move |_, _| match start.elapsed() > LONGEST_SCRIPT {
+            true => Err(mlua::Error::runtime(TOO_LONG)),
+            false => Ok(VmState::Continue),
+        },
+    )
+    .map_err(|e| anyhow!("{e}"))?;
+    let pen = Rc::new(RefCell::new(Pen {
+        mesh: Mesh::default(),
+        material: String::new(),
+        repeat: 2.0,
+        detail: SMALLEST,
+        color: None,
+        random: 0x2545_F491_4F6C_DD1D,
+        drawn: 0,
+    }));
+    install(&lua, &pen, params, origin, ground).map_err(|e| anyhow!("{e}"))?;
+    lock_in(&lua, start).map_err(|e| anyhow!("{e}"))?;
+    lua.load(script)
+        .set_name("script")
+        .set_mode(mlua::chunk::ChunkMode::Text)
+        .exec()
+        .map_err(|e| anyhow!("{e}"))?;
+    drop(lua);
+    let mesh = std::mem::take(&mut pen.borrow_mut().mesh);
+    Ok(mesh)
 }
 
 fn install(
@@ -765,7 +851,7 @@ fn install(
     pen: &Rc<RefCell<Pen>>,
     params: &serde_json::Value,
     origin: Vec3,
-    ground: Option<Arc<Caster>>,
+    ground: Ground,
 ) -> mlua::Result<()> {
     let g = lua.globals();
     let failed = |e: anyhow::Error| mlua::Error::runtime(e.to_string());
@@ -802,12 +888,7 @@ fn install(
                 "the kind of a colour is matt, gloss or metal",
             ));
         }
-        let (x, y) = color_cell([r, g, b].map(|c| c.clamp(0.0, 255.0) as u8));
-        let cell = COLOR_CELLS as f32;
-        pen.color = Some(Vec2::new(
-            (x as f32 + 0.5) / cell,
-            1.0 - (y as f32 + 0.5) / cell,
-        ));
+        pen.color = Some(palette_uv([r, g, b].map(|c| c.clamp(0.0, 255.0) as u8)));
         pen.material = name;
         Ok(())
     });
@@ -925,10 +1006,8 @@ fn install(
         "ground",
         lua.create_function(move |_, (x, y, z): (f32, f32, Option<f32>)| {
             let from = origin + Vec3::new(x, y, z.unwrap_or(50.0));
-            let hit = ground
-                .as_ref()
-                .and_then(|c| c.below(from.x, from.y, from.z, |_| true));
-            Ok(hit.map(|h| h.pos.z - origin.z))
+            let hit = ground(from).map_err(|e| mlua::Error::runtime(e.to_string()))?;
+            Ok(hit.map(|z| z - origin.z))
         })?,
     )?;
     let within = |pen: Rc<RefCell<Pen>>, detail: Option<i32>| {
@@ -1000,6 +1079,31 @@ mod tests {
         )
     }
 
+    #[test]
+    fn a_script_reaches_no_files_and_cannot_outlive_its_time() {
+        for gone in [
+            "dofile",
+            "loadfile",
+            "load",
+            "xpcall",
+            "string.dump",
+            "io",
+            "os",
+            "require",
+        ] {
+            run(&format!(
+                "assert({gone} == nil) mat('m') box{{at={{0,0,0}},size={{1,1,1}}}}"
+            ))
+            .unwrap();
+        }
+        run("assert(pcall(error, 'x') == false) mat('m') box{at={0,0,0},size={1,1,1}}").unwrap();
+        run("setmetatable({}, {__index = math}) mat('m') box{at={0,0,0},size={1,1,1}}").unwrap();
+        assert!(run("setmetatable({}, {__gc = function() end})").is_err());
+        let spin = "while true do pcall(function() while true do end end) end";
+        let e = run(spin).err().unwrap().to_string();
+        assert!(e.contains(TOO_LONG), "{e}");
+    }
+
     /// Volume by the divergence theorem: positive only when all faces point outward.
     fn volume(s: &Shape) -> f32 {
         s.finest_parts()
@@ -1042,6 +1146,9 @@ mod tests {
     fn bad_scripts_are_refused() {
         assert!(run("mat('nope') box{at={0,0,0},size={1,1,1}}").is_err());
         assert!(run("box{at={0,0,0},size={1,1,1}}").is_err());
+        let hidden = "mat('m') box{at={0,0,0},size={1,1,1}} \
+                      collision(function() mat('nope') box{at={0,0,0},size={1,1,1}} end)";
+        assert!(run(hidden).is_err());
         assert!(run("while true do end").is_err());
         assert!(run("os.exit(1)").is_err());
     }

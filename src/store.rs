@@ -38,6 +38,9 @@ pub struct Settings {
     /// Gigabytes of old geometry kept for undo.
     #[serde(default = "undo_gb")]
     pub undo_gb: u32,
+    /// The folder on another computer that backups of this project go to.
+    #[serde(default)]
+    pub external_backup: Option<String>,
 }
 
 fn undo_gb() -> u32 {
@@ -398,6 +401,7 @@ impl Project {
             autosave_minutes: 5,
             saved_at: now(),
             undo_gb: UNDO_GB,
+            external_backup: None,
         };
         let (id, len) = (pack.id, pack.finish()?);
         let mut project = Self {
@@ -716,6 +720,10 @@ impl Project {
         };
         let mut bytes = postcard::to_stdvec(&state)?;
         bytes.extend(postcard::to_stdvec(&FileRecords::of(&snap.history))?);
+        // The length in front of the packed bytes is 32 bits; more would leave a project that no longer opens.
+        if u32::try_from(bytes.len()).is_err() {
+            bail!("the project has grown past 4 GB and was not saved");
+        }
         let bytes = lz4_flex::compress_prepend_size(&bytes);
         self.write_files(&snap.files)?;
         write_atomic(&self.dir.join("state.bin"), &bytes)?;
@@ -741,9 +749,13 @@ impl Project {
     }
 
     pub fn write_settings(&self) -> Result<()> {
+        Self::write_settings_at(&self.dir, &self.settings)
+    }
+
+    pub fn write_settings_at(dir: &Path, settings: &Settings) -> Result<()> {
         write_atomic(
-            &self.dir.join("project.json"),
-            &serde_json::to_vec_pretty(&self.settings)?,
+            &dir.join("project.json"),
+            &serde_json::to_vec_pretty(settings)?,
         )
     }
 
@@ -765,7 +777,11 @@ impl Project {
         }
         let mut copy = Self {
             dir: dir.to_owned(),
-            settings: self.settings.clone(),
+            settings: Settings {
+                // A copy does not upload by itself.
+                external_backup: None,
+                ..self.settings.clone()
+            },
             on_disk: self.on_disk.clone(),
             ..*self
         };
@@ -790,6 +806,15 @@ pub fn copy_tree(from: &Path, to: &Path) -> Result<()> {
             false => fs::copy(e.path(), to).map(|_| ()).map_err(Into::into),
         }
     })
+}
+
+/// Keeps a second copy of the program away from a project.
+pub fn hold(dir: &Path) -> Result<File> {
+    let file = File::create(dir.join(".lock"))?;
+    if file.try_lock().is_err() {
+        bail!("this project is open in another copy of this program");
+    }
+    Ok(file)
 }
 
 const _: () = assert!(size_of::<Vertex>() == 24);

@@ -21,6 +21,7 @@ gpui-kit-assets = "1.1.0"
 gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 jpeg-encoder = "0.6"
+webp = { version = "0.3", default-features = false }
 libc = "0.2"
 lz4_flex = "0.11"
 memmap2 = "0.9"
@@ -34,9 +35,11 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 schemars = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
 wgpu = "31.0.1"
 meshopt = "0.7.0"
+bcdec_rs = "0.2.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = "0.38"

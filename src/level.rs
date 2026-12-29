@@ -13,10 +13,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::dae;
+use crate::labels;
 use crate::model::{Fnv, Material, Object, Shape, World, now};
 use crate::store::{PackWriter, Project, merged_files};
+use crate::stream;
 
-const MANIFEST: &str = ".agentic-export.json";
+pub(crate) const MANIFEST: &str = ".agentic-export.json";
 const MATERIALS: &str = "art/generated/main.materials.json";
 
 pub(crate) fn files(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -45,7 +47,7 @@ fn triple(v: Option<Value>) -> Option<[f64; 3]> {
     ])
 }
 
-fn read_object(world: &World, group: &Arc<str>, line: &str) -> Result<Object> {
+pub(crate) fn read_object(world: &World, group: &Arc<str>, line: &str) -> Result<Object> {
     let Value::Object(mut f) = serde_json::from_str(line)? else {
         bail!("not an object: {line}")
     };
@@ -113,7 +115,7 @@ fn read_object(world: &World, group: &Arc<str>, line: &str) -> Result<Object> {
     })
 }
 
-fn write_object(world: &World, level: &str, o: &Object) -> Map<String, Value> {
+pub(crate) fn write_object(world: &World, level: &str, o: &Object) -> Map<String, Value> {
     let renamed;
     let extra = match level == world.level {
         true => &o.extra,
@@ -193,6 +195,15 @@ impl Level {
         let all = files(from)?;
         let is_items = |p: &Path| p.file_name().is_some_and(|n| n == "items.level.json");
         let is_materials = |p: &Path| p.to_string_lossy().ends_with(".materials.json");
+        // What an export added to load the level by distance is undone: see `stream.rs`.
+        let added = |p: &Path| {
+            let name = relative(from, p);
+            [stream::FOLDER, stream::GROUP]
+                .iter()
+                .any(|f| name.strip_prefix(f).is_some_and(|n| n.starts_with('/')))
+        };
+        let all: Vec<PathBuf> = all.into_iter().filter(|p| !added(p)).collect();
+        let streamed = stream::read(from)?;
 
         let mut scenes: Vec<(Arc<str>, String)> = vec![];
         for p in all.iter().filter(|p| is_items(p)) {
@@ -200,14 +211,22 @@ impl Level {
             scenes.push((group.into(), fs::read_to_string(p)?));
         }
         // The folder may be called otherwise than the level inside it says.
+        let moved = streamed
+            .iter()
+            .filter_map(|(_, f)| f.get("shapeName")?.as_str());
         let name = scenes
             .iter()
-            .find_map(|(_, s)| {
+            .map(|(_, s)| s.as_str())
+            .find_map(|s| {
                 s.split("\"/levels/")
                     .nth(1)?
                     .split('/')
                     .next()
                     .map(str::to_owned)
+            })
+            .or_else(|| {
+                let mut paths = moved.map(|p| p.trim_start_matches('/'));
+                paths.find_map(|p| Some(p.strip_prefix("levels/")?.split('/').next()?.to_owned()))
             })
             .or_else(|| from.file_name().map(|n| n.to_string_lossy().into_owned()))
             .context("the level has no name")?;
@@ -215,12 +234,21 @@ impl Level {
             level: name.clone(),
             ..Default::default()
         };
+        let added = stream::group_line();
         let mut objects = vec![];
         for (group, text) in &scenes {
             for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                if line == added.trim_end() {
+                    continue;
+                }
                 objects
                     .push(read_object(&world, group, line).with_context(|| format!("in {group}"))?);
             }
+        }
+        for (group, fields) in streamed {
+            let line = Value::Object(fields).to_string();
+            let group: Arc<str> = group.into();
+            objects.push(read_object(&world, &group, &line)?);
         }
         let mut materials = BTreeMap::new();
         for p in all.iter().filter(|p| is_materials(p)) {
@@ -362,11 +390,25 @@ pub struct Exported {
     pub unchanged: usize,
     pub removed: usize,
     pub shapes: usize,
+    /// Objects that the game loads by distance, because the map is too large to load at once.
+    pub streamed: usize,
 }
 
 /// Writes the level to `out`, touching only files whose content changed since the previous export to that folder.
-/// Refuses a folder that holds anything not written by an earlier export.
+/// Refuses a folder that holds anything not written by an earlier export. A map that the game cannot hold at once is
+/// written so that it loads by distance.
 pub fn export(world: &World, project: &Path, out: &Path, level: &str) -> Result<Exported> {
+    export_with(world, project, out, level, Some(stream::Budget::default()))
+}
+
+/// As [`export`], with what may be loaded at once; without a budget every object is in the level file.
+pub fn export_with(
+    world: &World,
+    project: &Path,
+    out: &Path,
+    level: &str,
+    budget: Option<stream::Budget>,
+) -> Result<Exported> {
     let old: Manifest = match fs::read(out.join(MANIFEST)) {
         Ok(b) => serde_json::from_slice(&b)?,
         Err(_) if out.exists() && fs::read_dir(out)?.next().is_some() => bail!(
@@ -388,6 +430,18 @@ pub fn export(world: &World, project: &Path, out: &Path, level: &str) -> Result<
         );
     }
 
+    // The script of the level is ours to write, unless it came with one of its own: then nothing loads by distance.
+    let script = project.join("level").join(labels::SCRIPT_FILE);
+    let ours = match fs::read(&script) {
+        Ok(theirs) => theirs.starts_with(labels::SCRIPT_MARK.as_bytes()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", script.display())),
+    };
+    let plan = budget
+        .filter(|_| ours)
+        .and_then(|b| stream::plan(world, level, &project.join("level"), b));
+    let streams = |o: &Object| plan.as_ref().is_some_and(|p| p.streamed.contains(&o.id));
+
     enum Source<'a> {
         Shape(&'a Shape),
         Text(String),
@@ -408,14 +462,24 @@ pub fn export(world: &World, project: &Path, out: &Path, level: &str) -> Result<
     }
     let shapes = jobs.len();
 
+    for s in plan.iter().flat_map(|p| &p.shapes) {
+        jobs.insert(
+            s.name.to_string(),
+            (format!("{:016x}", s.hash), Source::Shape(s)),
+        );
+    }
+
     let mut text = |path: String, content: String| {
         let mut h = Fnv(3);
         h.write(content.as_bytes());
         jobs.insert(path, (format!("{:016x}", h.0), Source::Text(content)));
     };
     let mut groups: BTreeMap<&str, Vec<&Object>> = BTreeMap::new();
-    for o in world.objects.values() {
+    for o in world.objects.values().filter(|o| !streams(o)) {
         groups.entry(&o.group).or_default().push(o);
+    }
+    if plan.is_some() {
+        groups.entry(stream::GROUP).or_default();
     }
     let known: HashSet<String> = world
         .objects
@@ -430,6 +494,9 @@ pub fn export(world: &World, project: &Path, out: &Path, level: &str) -> Result<
             list.push_str(&serde_json::to_string(&write_object(world, level, o))?);
             list.push('\n');
         }
+        if let Some(p) = plan.as_ref().filter(|_| *group == stream::GROUP) {
+            list.push_str(&p.lines);
+        }
         // Every folder of the scene tree needs its SimGroup in the folder above.
         let mut path = *group;
         while let Some((above, name)) = path.rsplit_once('/') {
@@ -437,9 +504,14 @@ pub fn export(world: &World, project: &Path, out: &Path, level: &str) -> Result<
                 break;
             }
             let parent = above.rsplit('/').next().unwrap_or("");
-            let line = json!({"name": name, "class": "SimGroup", "__parent": parent, "persistentId": persistent_id(path)});
+            let line = match path == stream::GROUP {
+                true => stream::group_line(),
+                false => format!(
+                    "{}\n",
+                    json!({"name": name, "class": "SimGroup", "__parent": parent, "persistentId": persistent_id(path)})
+                ),
+            };
             let list = lines.entry(above.to_owned()).or_default();
-            let line = format!("{line}\n");
             if !list.contains(&line) {
                 list.push_str(&line);
             }
@@ -458,6 +530,14 @@ pub fn export(world: &World, project: &Path, out: &Path, level: &str) -> Result<
         materials.insert(m.name.clone(), serde_json::from_str(&json)?);
     }
     text(MATERIALS.into(), serde_json::to_string_pretty(&materials)?);
+    for (path, content) in plan.iter().flat_map(|p| &p.files) {
+        let mut h = Fnv(3);
+        h.write(content);
+        jobs.insert(
+            path.to_string(),
+            (format!("{:016x}", h.0), Source::Bytes(content.clone())),
+        );
+    }
     let raw = project.join("level");
     // What an undone merge left in the project stays out of the level.
     let merged = merged_files(project)?;
@@ -468,9 +548,19 @@ pub fn export(world: &World, project: &Path, out: &Path, level: &str) -> Result<
     for (name, f) in &world.files {
         jobs.insert(name.to_string(), (f.version(), Source::Bytes(f.bytes()?)));
     }
+    // Area names on the map of the game, and loading by distance.
+    if ours && (plan.is_some() || labels::read(world)?.iter().any(labels::Label::is_area)) {
+        let mut h = Fnv(3);
+        h.write(labels::SCRIPT.as_bytes());
+        jobs.insert(
+            labels::SCRIPT_FILE.into(),
+            (format!("{:016x}", h.0), Source::Text(labels::SCRIPT.into())),
+        );
+    }
     for p in files(&raw)? {
         let name = relative(&raw, &p);
-        if crate::files::loose(&name) {
+        // An imported export brings our script along: only the one above goes out.
+        if crate::files::loose(&name) || (ours && name == labels::SCRIPT_FILE) {
             continue;
         }
         if merged.contains(&name) && !used.contains(stem(&name)) {
@@ -517,6 +607,7 @@ pub fn export(world: &World, project: &Path, out: &Path, level: &str) -> Result<
         unchanged: jobs.len() - todo.len(),
         removed,
         shapes,
+        streamed: plan.as_ref().map_or(0, |p| p.streamed.len()),
     };
     let manifest = Manifest {
         level: level.into(),

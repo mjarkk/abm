@@ -13,6 +13,7 @@ use serde_json::{Map, Value};
 
 use crate::build::{self, Cut};
 use crate::geom::{Caster, inside};
+use crate::labels;
 use crate::model::{COLLISION_DETAIL, Draft, Object, Part, Shape, World, bounds, now};
 
 /// Which objects. All conditions given must hold.
@@ -35,6 +36,8 @@ pub struct Filter {
     pub name: Option<String>,
     /// Part of the scene tree folder, e.g. "sontplein_props".
     pub group: Option<String>,
+    /// A label (see the tool `labels`): inside that area, along that street or around that spot.
+    pub label: Option<String>,
     /// Name of the material the shape must have.
     pub material: Option<String>,
     /// Agent that changed it last.
@@ -56,6 +59,7 @@ impl Filter {
             && self.class.is_none()
             && self.name.is_none()
             && self.group.is_none()
+            && self.label.is_none()
             && self.material.is_none()
             && self.by.is_none()
             && self.since.is_none()
@@ -68,6 +72,10 @@ impl Filter {
         let uses = match self.repeated {
             true => uses(world),
             false => HashMap::new(),
+        };
+        let label = match &self.label {
+            Some(name) => Some(labels::find(&labels::read(world)?, name)?.clone()),
+            None => None,
         };
         let has = |part: &Option<String>, whole: &str| {
             part.as_ref()
@@ -97,6 +105,10 @@ impl Filter {
                     let p = at();
                     inside(poly, p[0], p[1])
                 })
+                && label.as_ref().is_none_or(|l| {
+                    let p = at();
+                    l.holds(p[0], p[1])
+                })
                 && self.material.as_ref().is_none_or(|m| {
                     world
                         .shape_of(o)
@@ -106,7 +118,8 @@ impl Filter {
         match &self.ids {
             Some(ids) => {
                 let mut out = vec![];
-                for id in ids {
+                let mut seen = HashSet::new();
+                for id in ids.iter().filter(|id| seen.insert(**id)) {
                     let o = world
                         .objects
                         .get(id)
@@ -252,12 +265,77 @@ fn new_object(world: &World, op: &Op) -> Result<Object> {
     })
 }
 
+/// What external users may make and write to. Their map is played on the owner's computer, and BeamNG runs what some
+/// objects hold: it pastes the `luaFunction` of a BeamNGTrigger into Lua, for one.
+const GUEST_CLASSES: [&str; 9] = [
+    "TSStatic",
+    "DecalRoad",
+    "River",
+    "MeshRoad",
+    "WaterBlock",
+    "WaterPlane",
+    "SpotLight",
+    "PointLight",
+    "SpawnSphere",
+];
+/// Parts of the names of fields that hold code, say what is spawned or name a file.
+const GUEST_NOT_FIELDS: [&str; 7] = [
+    "script", "command", "function", "lua", "class", "spawn", "file",
+];
+/// Metres of road an external user may draw at once; the checks walk along all of it.
+const GUEST_ROAD: f64 = 100_000.0;
+
+/// Refuses what an external user may not do to this object. Moving and deleting others is allowed.
+fn guest_may(op: &Op, o: &Object) -> Result<()> {
+    let writes = !matches!(op.what, Do::Set)
+        || op.fields.is_some()
+        || op.name.is_some()
+        || op.group.is_some()
+        || op.nodes.is_some()
+        || op.shape.is_some();
+    if writes && !GUEST_CLASSES.contains(&&*o.class) {
+        bail!(
+            "external users cannot make or write to a {}; only {}",
+            o.class,
+            GUEST_CLASSES.join(", ")
+        );
+    }
+    for key in op.fields.iter().flatten().map(|(k, _)| k) {
+        // The game does not mind the case of a field name.
+        let low = key.to_ascii_lowercase();
+        if GUEST_NOT_FIELDS.iter().any(|w| low.contains(w)) {
+            bail!("external users cannot set {key}: BeamNG may run it, or read a file by it");
+        }
+    }
+    let plain = |c: char| c.is_alphanumeric() || " _-.".contains(c);
+    if op.name.as_ref().is_some_and(|n| !n.chars().all(plain)) {
+        bail!("a name holds letters, digits, spaces, `_`, `-` and `.`");
+    }
+    let along = |w: &[[f64; 4]]| {
+        (0..3)
+            .map(|i| (w[1][i] - w[0][i]).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    };
+    if op
+        .nodes
+        .as_ref()
+        .is_some_and(|n| n.windows(2).map(along).sum::<f64>() > GUEST_ROAD)
+    {
+        bail!("a road of more than {} km", GUEST_ROAD / 1000.0);
+    }
+    Ok(())
+}
+
 /// The game loads only what lies below `main/MissionGroup`; a shorter name gets the rest of the path.
 fn folder(group: &str) -> Result<String> {
     const TOP: &str = "main/MissionGroup";
     let g = group.trim_matches('/');
-    let wrong = |p: &str| p.is_empty() || p == "." || p == ".." || p.contains(['\\', ':']);
-    if g.split('/').any(wrong) {
+    let wrong = |p: &str| {
+        let odd = |c: char| c.is_control() || c == '\\' || c == ':';
+        p.is_empty() || p == "." || p == ".." || p.len() > 100 || p.contains(odd)
+    };
+    if g.split('/').any(wrong) || g.split('/').count() > 10 {
         bail!("{group:?} is no folder of the scene tree; give a name, or {TOP}/generated/<name>");
     }
     let below = g.strip_prefix("main/").unwrap_or(g);
@@ -298,8 +376,8 @@ fn apply(world: &World, op: &Op, o: &mut Object) -> Result<()> {
         ));
     }
     if let Some(s) = op.scale {
-        if s.iter().any(|v| *v <= 0.0) {
-            bail!("a scale must be above zero");
+        if s.iter().any(|v| !(*v > 0.0 && *v <= 1000.0)) {
+            bail!("a scale lies above zero and at most at 1000");
         }
         o.scale = Some(s);
     }
@@ -360,6 +438,22 @@ pub fn edit_but(
     why: &str,
     ops: &[Op],
     keep: &[Keep],
+) -> Result<Edited> {
+    change(world, by, why, ops, keep, false)
+}
+
+/// `edit` for an external user.
+pub fn edit_as_guest(world: &mut World, by: &str, why: &str, ops: &[Op]) -> Result<Edited> {
+    change(world, by, why, ops, &[], true)
+}
+
+fn change(
+    world: &mut World,
+    by: &str,
+    why: &str,
+    ops: &[Op],
+    keep: &[Keep],
+    guest: bool,
 ) -> Result<Edited> {
     let merged: HashSet<Arc<str>> = match keep.is_empty() {
         true => HashSet::new(),
@@ -460,7 +554,14 @@ pub fn edit_but(
                 }
             }
             for mut o in targets {
+                if guest {
+                    guest_may(op, &o)?;
+                }
                 apply(world, op, &mut o)?;
+                // Fields set one call after another must not make an object of any size.
+                if guest && op.fields.is_some() && o.extra.len() > 16 << 10 {
+                    bail!("object {} would have more than 16 KB of fields", o.id);
+                }
                 if op.on_ground {
                     let (x, y, z) = (o.pos[0] as f32, o.pos[1] as f32, o.pos[2] as f32);
                     let own = o.id;
@@ -534,14 +635,22 @@ pub fn describe(world: &World, o: &Object) -> String {
 
 /// Whether `name` is `pattern`, in which every * stands for any text.
 pub fn fits(pattern: &str, name: &str) -> bool {
-    let Some((start, rest)) = pattern.split_once('*') else {
-        return pattern == name;
-    };
-    name.strip_prefix(start).is_some_and(|name| {
-        (0..=name.len())
-            .filter(|i| name.is_char_boundary(*i))
-            .any(|i| fits(rest, &name[i..]))
-    })
+    // Goes back only to the last *, so no pattern takes long.
+    let (p, n) = (pattern.as_bytes(), name.as_bytes());
+    let (mut i, mut j, mut star) = (0, 0, None);
+    while j < n.len() {
+        if p.get(i) == Some(&b'*') {
+            star = Some((i, j));
+            i += 1;
+        } else if p.get(i) == Some(&n[j]) {
+            (i, j) = (i + 1, j + 1);
+        } else if let Some((s, from)) = star {
+            (i, j, star) = (s + 1, from + 1, Some((s, from + 1)));
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|c| *c == b'*')
 }
 
 /// What stays, whatever is cut or deleted there. All conditions given must hold.
@@ -940,6 +1049,7 @@ impl CutPlan {
 pub fn free_shape_name(world: &World, name: &str) -> String {
     let clean: String = name
         .chars()
+        .take(80)
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
                 c
@@ -1013,6 +1123,73 @@ mod tests {
             )],
         );
         assert_eq!(w.objects[&e.unwrap().added[0]].pos, [3.0, 3.0, 5.0]);
+    }
+
+    #[test]
+    fn external_users_plant_nothing_the_game_runs() {
+        let mut w = world();
+        let add = |class: &str, more: Value| {
+            let mut v = json!({"do": "add", "class": class, "pos": [3, 3, 5]});
+            v.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            op(v)
+        };
+        for bad in [
+            add("BeamNGTrigger", json!({})),
+            add("Prefab", json!({})),
+            add(
+                "SpawnSphere",
+                json!({"fields": {"spawnScript": "echo(1);"}}),
+            ),
+            add(
+                "TSStatic",
+                json!({"shape": "post", "fields": {"LuaFunction": "x"}}),
+            ),
+            add(
+                "TSStatic",
+                json!({"shape": "post", "fields": {"className": "x"}}),
+            ),
+            add(
+                "TSStatic",
+                json!({"shape": "post", "name": "a\"}) os.exit()"}),
+            ),
+        ] {
+            assert!(
+                edit_as_guest(&mut w, "eve/a", "", &[bad.clone()]).is_err(),
+                "{bad:?}"
+            );
+        }
+        // The owner's own agents may make a trigger; a guest may then delete it, but not fill it.
+        let id = edit(&mut w, "a", "", &[add("BeamNGTrigger", json!({}))])
+            .unwrap()
+            .added[0];
+        let on = |what: &str, more: Value| {
+            let mut v = json!({"do": what, "which": {"ids": [id, id]}});
+            v.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            [op(v)]
+        };
+        for bad in [
+            on("set", json!({"fields": {"luaFunction": "x"}})),
+            on("set", json!({"name": "x"})),
+            on("copy", json!({})),
+        ] {
+            assert!(edit_as_guest(&mut w, "eve/a", "", &bad).is_err(), "{bad:?}");
+        }
+        edit_as_guest(&mut w, "eve/a", "", &on("set", json!({"shift": [1, 0, 0]}))).unwrap();
+        edit_as_guest(&mut w, "eve/a", "", &on("delete", json!({}))).unwrap();
+        let fine = add("TSStatic", json!({"shape": "post", "name": "post 1"}));
+        edit_as_guest(&mut w, "eve/a", "", &[fine]).unwrap();
+    }
+
+    #[test]
+    fn no_pattern_takes_long() {
+        assert!(fits("a*b*c", "axxbxxbc") && fits("*", "") && fits("ab", "ab"));
+        assert!(!fits("a*b", "abc") && !fits("a", "ab"));
+        assert!(!fits(&"*a".repeat(100_000), &"a".repeat(200)));
+        assert!(fits(&"*".repeat(1_000_000), "a"));
     }
 
     #[test]

@@ -446,6 +446,21 @@ impl Renderer {
         })
     }
 
+    /// Gives the video memory back, once no project is shown any more.
+    pub fn let_go(&self) {
+        let view = View {
+            camera: Camera::above(0.0, 0.0, 0.0, 100.0),
+            width: 16,
+            height: 16,
+            mode: Mode::Game,
+            marked: vec![],
+            lines: vec![],
+            flats: vec![],
+            on_top: false,
+        };
+        self.request(view, true, |_| {});
+    }
+
     /// Of the whole card, as the driver counts it now. None before the first picture, or when the driver cannot tell.
     pub fn memory(&self) -> Option<Memory> {
         self.card.lock().as_ref()?.memory()

@@ -227,6 +227,12 @@ fn same_place(a: &Object, b: &Object) -> bool {
 }
 
 fn mark(cells: &mut Cells, triangle: &[Vec3; 3]) {
+    // A triangle of kilometres, or endless large ones, would take all memory.
+    let (min, max) = crate::model::bounds(triangle.iter().copied());
+    let across = (max - min) / CELL + 1.0;
+    if across.x * across.y > 1e6 || cells.len() > 4_000_000 {
+        return;
+    }
     strips(triangle, 1, |y, row| {
         strips(row, 0, |x, piece| {
             let zs = piece.iter().map(|p| p.z);
