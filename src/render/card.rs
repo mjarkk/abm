@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use ash::vk;
 use parking_lot::Mutex;
 
 const MB: u64 = 1 << 20;
+const MACOS: bool = cfg!(target_os = "macos");
 /// Stays free for the desktop. More with a server than with the window, so that servers give way first.
 const RESERVE_WINDOW: u64 = 2000 * MB;
 const RESERVE_SERVER: u64 = 3000 * MB;
@@ -65,12 +65,17 @@ pub struct Card {
 impl Card {
     /// Takes no video memory yet. Only the window gets the real card: tests and copies that ended while they were drawing are
     /// thought to have hung the driver, and with it the whole computer (28 Dec 2026). They draw on the processor.
+    /// macOS has no driver for that, so there everybody gets the real card.
     pub fn find(role: Role) -> Result<Self> {
-        if role == Role::Server {
+        let on_processor = role == Role::Server && !MACOS;
+        if on_processor {
             only_processor()?;
         }
         let mut options = wgpu::InstanceDescriptor::new_without_display_handle();
-        options.backends = wgpu::Backends::VULKAN;
+        options.backends = match MACOS {
+            true => wgpu::Backends::METAL,
+            false => wgpu::Backends::VULKAN,
+        };
         // The last safety net, when others fill the card while a picture is being made.
         options.memory_budget_thresholds.for_resource_creation = Some(95);
         let instance = wgpu::Instance::new(options);
@@ -79,7 +84,7 @@ impl Card {
             ..Default::default()
         }))
         .map_err(|e| anyhow!("no usable graphics card: {e}"))?;
-        if role == Role::Server && adapter.get_info().device_type != wgpu::DeviceType::Cpu {
+        if on_processor && adapter.get_info().device_type != wgpu::DeviceType::Cpu {
             bail!("a server draws on the processor only, and the driver for that did not start");
         }
         Ok(Self { adapter })
@@ -90,37 +95,46 @@ impl Card {
         if self.adapter.get_info().device_type == wgpu::DeviceType::Cpu {
             return None;
         }
-        // Sound: only reads from the driver, and the instance and the card live as long as the adapter.
-        unsafe {
-            let hal = self.adapter.as_hal::<wgpu::hal::api::Vulkan>()?;
-            let instance = hal.shared_instance().raw_instance();
-            let card = hal.raw_physical_device();
-            let known = instance.enumerate_device_extension_properties(card).ok()?;
-            let name = ash::ext::memory_budget::NAME;
-            if !known
-                .iter()
-                .any(|e| e.extension_name_as_c_str() == Ok(name))
-            {
-                return None;
-            }
-            let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-            let mut all = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-            instance.get_physical_device_memory_properties2(card, &mut all);
-            let heaps = all.memory_properties;
-            let heaps = &heaps.memory_heaps[..heaps.memory_heap_count as usize];
-            // Small extra heaps are windows on the same memory.
-            let (i, heap) = heaps
-                .iter()
-                .enumerate()
-                .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-                .max_by_key(|(_, h)| h.size)?;
-            // The budget is what this program could have: what is free and what it has.
-            Some(Memory {
-                total: heap.size,
-                free: budget.heap_budget[i].saturating_sub(budget.heap_usage[i]),
-                ours: budget.heap_usage[i],
-            })
+        #[cfg(target_os = "macos")]
+        return super::macos::memory(&self.adapter);
+        #[cfg(not(target_os = "macos"))]
+        vulkan_memory(&self.adapter)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn vulkan_memory(adapter: &wgpu::Adapter) -> Option<Memory> {
+    use ash::vk;
+    // Sound: only reads from the driver, and the instance and the card live as long as the adapter.
+    unsafe {
+        let hal = adapter.as_hal::<wgpu::hal::api::Vulkan>()?;
+        let instance = hal.shared_instance().raw_instance();
+        let card = hal.raw_physical_device();
+        let known = instance.enumerate_device_extension_properties(card).ok()?;
+        let name = ash::ext::memory_budget::NAME;
+        if !known
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(name))
+        {
+            return None;
         }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut all = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        instance.get_physical_device_memory_properties2(card, &mut all);
+        let heaps = all.memory_properties;
+        let heaps = &heaps.memory_heaps[..heaps.memory_heap_count as usize];
+        // Small extra heaps are windows on the same memory.
+        let (i, heap) = heaps
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .max_by_key(|(_, h)| h.size)?;
+        // The budget is what this program could have: what is free and what it has.
+        Some(Memory {
+            total: heap.size,
+            free: budget.heap_budget[i].saturating_sub(budget.heap_usage[i]),
+            ours: budget.heap_usage[i],
+        })
     }
 }
 
@@ -155,11 +169,25 @@ pub fn game_runs() -> bool {
     {
         return runs;
     }
-    let mut programs = fs::read_dir("/proc").into_iter().flatten().flatten();
-    let runs = programs
-        .any(|e| fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.starts_with("BeamNG")));
+    let runs = programs().iter().any(|p| p.starts_with("BeamNG"));
     *last = Some((Instant::now(), runs));
     runs
+}
+
+#[cfg(target_os = "macos")]
+use super::macos::programs;
+
+#[cfg(not(target_os = "macos"))]
+fn programs() -> Vec<String> {
+    let all = fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(|e| fs::read_to_string(e.path().join("comm")).ok())
+        .collect()
+}
+
+fn is_running(pid: libc::pid_t) -> bool {
+    // Sound: signal 0 is never sent, it only asks whether the process is there.
+    let there = unsafe { libc::kill(pid, 0) } == 0;
+    there || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 /// How much this program may take.
@@ -236,12 +264,12 @@ impl Share {
         let signs = folder().and_then(|d| Ok(fs::read_dir(d)?));
         for f in signs.into_iter().flatten().flatten() {
             let name = f.file_name();
-            let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            let Some(pid) = name.to_str().and_then(|n| n.parse::<libc::pid_t>().ok()) else {
                 continue;
             };
-            if !fs::exists(format!("/proc/{pid}")).unwrap_or(true) {
+            if !is_running(pid) {
                 fs::remove_file(f.path()).ok();
-            } else if pid != std::process::id() {
+            } else if pid as u32 != std::process::id() {
                 return false;
             }
         }

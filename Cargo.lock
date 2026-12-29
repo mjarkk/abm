@@ -139,6 +139,7 @@ dependencies = [
  "memmap2",
  "meshopt",
  "mlua",
+ "objc2-metal 0.3.2",
  "parking_lot",
  "pollster",
  "postcard",

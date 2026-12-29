@@ -4,7 +4,7 @@ Rust + GPUI program in which agents edit BeamNG maps together over MCP, and the 
 
 ## After every change
 
-The user starts the installed copy from the GNOME application menu, not the one in `target/`, and wants it kept up to
+The user starts the installed copy from the application menu (GNOME, or ~/Applications on macOS), not the one in `target/`, and wants it kept up to
 date. So after a change is finished and tested, always run:
 
 ```sh
@@ -25,6 +25,8 @@ An open window then offers to restart. Never stop or restart it yourself: agents
   the whole desktop once. `gpu.rs` lists what a picture needs before it loads it: only the drawn level of detail, textures only as
   large as anyone sees
 - `session.rs` the open project, agents and autosave; `mcp.rs` the tools; `edit.rs`, `build.rs` (Lua shapes), `check.rs`
+- `desktop.rs` installing, restarting and ending, for Linux and macOS; `render/macos.rs` memory and running programs on macOS.
+  There GPUI ends the process inside `run`: what must happen at the end goes in `fit_into_macos` in `ui.rs`
 - `ui.rs` the window; `overlay.rs` roads, viewpoints and outlines drawn into the world
 
 ## Rules

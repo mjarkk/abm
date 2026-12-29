@@ -39,7 +39,7 @@ Measured with a city of 82,633 objects and 3,036 models, on a PC with an RTX 508
 
 Early, and made for one map: a model of the Dutch city of Groningen. Know this before you try it on something else:
 
-- **Linux with Wayland only.**
+- **Linux with Wayland, or macOS.** macOS is new and tried on Apple silicon only.
 - **Import reads one style of level.** Models must be Collada files (`.dae`) laid out like those of the exporter this
   was made for, with positions, normals and one set of texture coordinates. `.cdae` models, terrain blocks and forests
   are not supported, so most levels made in the BeamNG editor will not import properly.
@@ -49,13 +49,14 @@ Early, and made for one map: a model of the Dutch city of Groningen. Know this b
 
 You need:
 
-- a graphics card with Vulkan
+- on Linux a graphics card with Vulkan; on macOS any Mac with Metal
 - [Rust](https://rustup.rs) (the right version is picked automatically)
-- a C and C++ compiler, and the development files of libxkbcommon
+- a C and C++ compiler, and on Linux the development files of libxkbcommon
 
 ```sh
 sudo dnf install gcc-c++ libxkbcommon-devel        # Fedora
 sudo apt install build-essential libxkbcommon-dev  # Debian, Ubuntu
+xcode-select --install                             # macOS
 ```
 
 Then, in a clone of this repository:
@@ -65,8 +66,9 @@ cargo build --release
 ./target/release/agentic-beamng-maps --install
 ```
 
-This copies the program to `~/.local/bin` and adds **Agentic BeamNG Maps** to the application menu. Run both lines again
-to update; a window that is open then offers to restart.
+On Linux this copies the program to `~/.local/bin` and adds **Agentic BeamNG Maps** to the application menu. On macOS it
+makes `~/Applications/Agentic BeamNG Maps.app`. Run both lines again to update; a window that is open then offers to
+restart.
 
 ## Connect your agents
 
@@ -107,7 +109,7 @@ Agents pass their own name with every call. That keeps them apart when several s
 | Switch between agents and map | **Agents** shows what every agent sees, side by side; click one to follow it on the map. **Map** is the map with the agents beside it. Ctrl+Tab switches |
 | Look from above | **From above**; drag to move, wheel to zoom |
 | Show overlays | **Roads**, **Viewpoints**, **Edits**, **Collision** |
-| Save | **Save** or Ctrl+S; also every 5 minutes and on closing. Click **Autosave** for another interval |
+| Save | **Save** or Ctrl+S (macOS: Cmd+S); also every 5 minutes and on closing. Click **Autosave** for another interval |
 
 **Import** makes a project from a level folder and only reads that folder. A project is a folder of its own: **Save as…**
 makes a copy you can keep or move elsewhere.
@@ -122,6 +124,8 @@ The program is made to run beside the game:
 - When BeamNG starts, the window gives everything back within some seconds. It only draws again when you move the view,
   with at most 450 MB.
 
+A Mac with Apple silicon has one memory for everything. There the same numbers go for what is free of that.
+
 The bottom line of the window and `project` with `do: "status"` show what is in use.
 
 ## Command line
@@ -134,9 +138,10 @@ agentic-beamng-maps serve <project folder> [port]
 
 `serve` runs the MCP server without a window:
 
-- It draws on the processor, with Mesa's lavapipe (Fedora: `mesa-vulkan-drivers`). It never opens the driver of the
+- On Linux it draws on the processor, with Mesa's lavapipe (Fedora: `mesa-vulkan-drivers`). It never opens the driver of the
   graphics card and takes no video memory.
-- That is slow: a picture takes seconds, the first one 10 to 20. Any number of servers can run beside the window, but
+- On macOS it draws on the graphics card, with at most 900 MB.
+- On the processor it is slow: a picture takes seconds, the first one 10 to 20. Any number of servers can run beside the window, but
   only one draws at a time, and none while BeamNG runs.
 - It stops after half an hour without requests, or five minutes when the program that started it is gone.
 - It does **not** save when it stops.

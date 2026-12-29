@@ -2,6 +2,8 @@
 
 mod card;
 mod gpu;
+#[cfg(target_os = "macos")]
+mod macos;
 mod scene;
 mod texture;
 

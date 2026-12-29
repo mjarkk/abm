@@ -35,9 +35,16 @@ schemars = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
-ash = "0.38"
 wgpu = "31.0.1"
 meshopt = "0.7.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = "0.38"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Without `runtime_shaders` the build needs Xcode's separate Metal Toolchain.
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
 
 [profile.dev]
 opt-level = 1

@@ -14,14 +14,32 @@ use crate::render::Role;
 use crate::session::Session;
 
 pub const APP_ID: &str = "app.agenticbeamngmaps.AgenticBeamngMaps";
+#[cfg(not(target_os = "macos"))]
 const ICON: &str = include_str!("../assets/icon.svg");
+#[cfg(target_os = "macos")]
+const ICON: &[u8] = include_bytes!("../assets/icon.icns");
 
-fn program() -> Result<PathBuf> {
+fn home() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME is not set")?;
-    Ok(PathBuf::from(home).join(".local/bin/agentic-beamng-maps"))
+    Ok(PathBuf::from(home))
 }
 
-/// Copies the program to ~/.local/bin and puts it in the application menu.
+#[cfg(not(target_os = "macos"))]
+fn program() -> Result<PathBuf> {
+    Ok(home()?.join(".local/bin/agentic-beamng-maps"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn bundle() -> Result<PathBuf> {
+    Ok(home()?.join("Applications/Agentic BeamNG Maps.app"))
+}
+
+#[cfg(target_os = "macos")]
+fn program() -> Result<PathBuf> {
+    Ok(bundle()?.join("Contents/MacOS/agentic-beamng-maps"))
+}
+
+/// Copies the program to its place for this user and puts it in the application menu, on macOS in ~/Applications.
 pub fn install() -> Result<PathBuf> {
     let program = program()?;
     let current = std::env::current_exe()?;
@@ -33,17 +51,51 @@ pub fn install() -> Result<PathBuf> {
             .and_then(|_| fs::rename(&temp, &program))
             .with_context(|| format!("cannot write {}", program.display()))?;
     }
-    let data = match std::env::var_os("XDG_DATA_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => {
-            PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".local/share")
-        }
-    };
-    write_launcher(&data, &program)?;
+    add_to_menu(&program)?;
     Ok(program)
 }
 
-fn write_launcher(data: &Path, program: &Path) -> Result<()> {
+fn write(path: &Path, content: &[u8]) -> Result<()> {
+    path.parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| fs::write(path, content))
+        .with_context(|| format!("cannot write {}", path.display()))
+}
+
+#[cfg(target_os = "macos")]
+fn add_to_menu(_: &Path) -> Result<()> {
+    // Without LSAppNapIsDisabled macOS slows the server for agents down while the window is out of sight.
+    let info = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>{APP_ID}</string>
+    <key>CFBundleName</key><string>Agentic BeamNG Maps</string>
+    <key>CFBundleExecutable</key><string>agentic-beamng-maps</string>
+    <key>CFBundleIconFile</key><string>icon</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>{version}</string>
+    <key>CFBundleVersion</key><string>{version}</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+    <key>LSAppNapIsDisabled</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+"#,
+        version = env!("CARGO_PKG_VERSION")
+    );
+    let contents = bundle()?.join("Contents");
+    write(&contents.join("Resources/icon.icns"), ICON)?;
+    write(&contents.join("Info.plist"), info.as_bytes())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn add_to_menu(program: &Path) -> Result<()> {
+    let data = match std::env::var_os("XDG_DATA_HOME") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => home()?.join(".local/share"),
+    };
     let program = program.display();
     let entry = format!(
         "[Desktop Entry]\n\
@@ -59,16 +111,31 @@ fn write_launcher(data: &Path, program: &Path) -> Result<()> {
     );
     let icon = data.join(format!("icons/hicolor/scalable/apps/{APP_ID}.svg"));
     let launcher = data.join(format!("applications/{APP_ID}.desktop"));
-    for (path, content) in [(icon, ICON), (launcher, entry.as_str())] {
-        path.parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| fs::write(&path, content))
-            .with_context(|| format!("cannot write {}", path.display()))?;
-    }
-    Ok(())
+    write(&icon, ICON.as_bytes())?;
+    write(&launcher, entry.as_bytes())
 }
 
 /// Whether `install` replaced the file this process was started from.
+#[cfg(target_os = "macos")]
+pub fn replaced() -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::sync::OnceLock;
+    // The window asks from its start on, so the first answer is about the file that runs.
+    static STARTED: OnceLock<Option<(PathBuf, u64)>> = OnceLock::new();
+    let file = |p: &Path| fs::metadata(p).ok().map(|m| m.ino());
+    let started = STARTED.get_or_init(|| {
+        let path = std::env::current_exe().ok()?;
+        let id = file(&path)?;
+        Some((path, id))
+    });
+    let Some((path, id)) = started else {
+        return false;
+    };
+    file(path) != Some(*id) && program().is_ok_and(|p| p.is_file())
+}
+
+/// Whether `install` replaced the file this process was started from.
+#[cfg(not(target_os = "macos"))]
 pub fn replaced() -> bool {
     let running = fs::read_link("/proc/self/exe").unwrap_or_default();
     running.to_string_lossy().ends_with(" (deleted)") && program().is_ok_and(|p| p.is_file())
@@ -98,16 +165,30 @@ pub fn tell(text: impl std::fmt::Display) {
 
 /// For what the user must know while there is no window: started from the menu, nobody sees stderr.
 pub fn notify(text: &str) {
-    let sent = Command::new("notify-send")
-        .args(["--app-name=Agentic BeamNG Maps", "--icon", APP_ID])
-        .args(["Agentic BeamNG Maps", text])
-        .status();
-    if let Err(e) = sent {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = Command::new("osascript");
+        c.args(["-e", "on run texts"]);
+        c.args([
+            "-e",
+            "display notification (item 1 of texts) with title \"Agentic BeamNG Maps\"",
+        ]);
+        c.args(["-e", "end run", "--", text]);
+        c
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut command = {
+        let mut c = Command::new("notify-send");
+        c.args(["--app-name=Agentic BeamNG Maps", "--icon", APP_ID]);
+        c.args(["Agentic BeamNG Maps", text]);
+        c
+    };
+    if let Err(e) = command.status() {
         tell(format!("cannot show a notification: {e}"));
     }
 }
 
-/// More than any picture takes. A server draws on the processor: slow, and no danger to the graphics card.
+/// More than any picture takes. On Linux a server draws on the processor: slow, and no danger to the graphics card.
 fn patience(role: Role) -> Duration {
     Duration::from_secs(match role {
         Role::Window => 20,
@@ -176,6 +257,9 @@ static SIGNALLED: AtomicI32 = AtomicI32::new(-1);
 extern "C" fn note(_: libc::c_int) {
     // Sound: only `write`, which a signal handler may use, and errno is put back.
     unsafe {
+        #[cfg(target_os = "macos")]
+        let errno = libc::__error();
+        #[cfg(not(target_os = "macos"))]
         let errno = libc::__errno_location();
         let before = *errno;
         libc::write(SIGNALLED.load(Ordering::Relaxed), [1u8].as_ptr().cast(), 1);

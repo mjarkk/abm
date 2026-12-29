@@ -33,12 +33,56 @@ const CAPTION: f32 = 48.0;
 const GAP: f32 = 8.0;
 const AUTOSAVE_CHOICES: [u32; 6] = [0, 1, 2, 5, 10, 30];
 
+#[cfg(target_os = "macos")]
+actions!(agentic_beamng_maps, [Quit]);
+
+/// macOS ends the process inside `run`, so all that must happen at the end happens here. It also comes by when the program is
+/// quit from the Dock or the user logs out, which cannot be refused any more.
+#[cfg(target_os = "macos")]
+fn fit_into_macos(session: &Arc<Session>, cx: &mut App) {
+    let last = session.clone();
+    cx.on_app_quit(move |_| {
+        if let Err(e) = desktop::end_anyway(&last) {
+            desktop::notify(&format!("{e:#}"));
+        }
+        std::future::ready(())
+    })
+    .detach();
+    let last = session.clone();
+    cx.on_action(move |_: &Quit, _| end_beside(&last));
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.set_menus([Menu::new("Agentic BeamNG Maps")
+        .items([MenuItem::action("Quit Agentic BeamNG Maps", Quit)])]);
+    cx.activate(true);
+}
+
+/// The window waits for the picture in progress; `Editor` quits when all is ended.
+fn end_beside(session: &Arc<Session>) {
+    let session = session.clone();
+    std::thread::spawn(move || desktop::end(&session));
+}
+
+fn quit(session: &Session, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    if session.starts_again()
+        && let Ok(bundle) = desktop::bundle()
+    {
+        cx.set_restart_path(bundle);
+        return cx.restart();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = session;
+    cx.quit()
+}
+
 pub fn run(session: Arc<Session>, server: String) {
     gpui_platform::application()
         .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx| {
             gpui_component::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            #[cfg(target_os = "macos")]
+            fit_into_macos(&session, cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
@@ -55,9 +99,7 @@ pub fn run(session: Arc<Session>, server: String) {
                 window.set_window_title("Agentic BeamNG Maps");
                 let last = session.clone();
                 window.on_window_should_close(cx, move |_, _| {
-                    // The window waits for the picture in progress; `Editor` quits when all is ended.
-                    let session = last.clone();
-                    std::thread::spawn(move || desktop::end(&session));
+                    end_beside(&last);
                     false
                 });
                 let view = cx.new(|cx| Editor::new(session, server, window, cx));
@@ -255,9 +297,10 @@ impl Editor {
         let tick = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(LOOK_FOR_CHANGES).await;
-                let alive = this.update(cx, |this, cx| {
+                let ended = this.update(cx, |this, cx| {
                     if this.session.ended() {
-                        return cx.quit();
+                        quit(&this.session, cx);
+                        return true;
                     }
                     if !this.outdated && desktop::replaced() {
                         this.outdated = true;
@@ -266,8 +309,9 @@ impl Editor {
                     if this.key().is_some_and(|k| this.wants(&k)) || this.busy() {
                         cx.notify();
                     }
+                    false
                 });
-                if alive.is_err() {
+                if ended.unwrap_or(true) {
                     return;
                 }
             }
@@ -1449,7 +1493,7 @@ impl Render for Editor {
                 if flying && !k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform {
                     this.keys.insert(k.key.to_lowercase());
                     cx.notify();
-                } else if k.key == "s" && k.modifiers.control {
+                } else if k.key == "s" && k.modifiers.secondary(cx) {
                     this.work(cx, |s| s.save().map(|_| ()));
                 } else if k.key == "tab" && k.modifiers.control {
                     this.watching = match this.watching {
