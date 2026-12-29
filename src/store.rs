@@ -2,6 +2,7 @@
 //! (geometry, laid out as the graphics card wants it, so opening is only a memory map) and `level/` (textures and
 //! other files that go into the BeamNG level unchanged; the JSON files directly in it have a history, see `files`).
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -16,10 +17,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::files::{self, LevelFile, LevelFiles};
 use crate::model::{
-    Change, Draft, Geometry, Material, Object, PackPos, Part, Shape, Vertex, World, now,
+    Change, Draft, Geometry, Material, Object, PackPos, Part, Shape, UNDO_GB, Vertex, World, now,
 };
 
 const FORMAT: u32 = 1;
+/// Geometry is spread over files of about this size, so that cleaning up writes only the mostly dead ones again.
+const SEGMENT: u64 = 256 << 20;
+/// A place in the geometry is one number: the file (segment) above this bit, the byte in it below. Segment 0 is the
+/// only file of projects saved before segments, so these open as they are.
+const SHIFT: u32 = 40;
 const MAGIC: &[u8; 16] = b"agentic-pack-01\n";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -29,6 +35,13 @@ pub struct Settings {
     pub level: String,
     pub autosave_minutes: u32,
     pub saved_at: u64,
+    /// Gigabytes of old geometry kept for undo.
+    #[serde(default = "undo_gb")]
+    pub undo_gb: u32,
+}
+
+fn undo_gb() -> u32 {
+    UNDO_GB
 }
 
 pub struct Project {
@@ -37,6 +50,8 @@ pub struct Project {
     pack: u64,
     pack_len: u64,
     pub saved_rev: u64,
+    /// Smaller in tests.
+    segment_size: u64,
     /// The files of `level/` that have a history, as this program last read or wrote them.
     on_disk: LevelFiles,
 }
@@ -116,11 +131,57 @@ impl FileRecords {
 pub struct PackWriter {
     file: BufWriter<File>,
     pub id: u64,
-    pub len: u64,
+    segment: u64,
+    /// Bytes in the segment that is being written.
+    len: u64,
+    /// A segment that would grow past this is followed by a new one.
+    cap: u64,
+    path: PathBuf,
 }
 
-fn pack_path(dir: &Path, id: u64) -> PathBuf {
-    dir.join(format!("meshes-{id:x}.pack"))
+fn pack_path(dir: &Path, id: u64, segment: u64) -> PathBuf {
+    match segment {
+        0 => dir.join(format!("meshes-{id:x}.pack")),
+        n => dir.join(format!("meshes-{id:x}-{n}.pack")),
+    }
+}
+
+/// (segment, byte in it)
+fn split(place: u64) -> (u64, u64) {
+    (place >> SHIFT, place & ((1 << SHIFT) - 1))
+}
+
+/// The segment and the end of a shape in it.
+fn extent(at: PackPos) -> (u64, u64) {
+    let (segment, start) = split(at.indices.0);
+    (segment, start + at.indices.1 as u64 * 4)
+}
+
+/// Maps the segment of a shape, once for all shapes in it.
+fn mapped(
+    maps: &mut HashMap<u64, Arc<Mmap>>,
+    dir: &Path,
+    id: u64,
+    at: PackPos,
+) -> Result<Geometry> {
+    let (segment, end) = extent(at);
+    let map = match maps.entry(segment) {
+        Entry::Occupied(e) => e.get().clone(),
+        Entry::Vacant(e) => {
+            let file = File::open(pack_path(dir, id, segment))?;
+            // Sound as long as nobody cuts the file below what a save has written: saves only append, and
+            // cleaning up writes other files.
+            e.insert(Arc::new(unsafe { Mmap::map(&file)? })).clone()
+        }
+    };
+    if (map.len() as u64) < end {
+        bail!("the geometry files of this project are incomplete");
+    }
+    Ok(Geometry::Mapped {
+        map,
+        vertices: (split(at.vertices.0).1, at.vertices.1),
+        indices: (split(at.indices.0).1, at.indices.1),
+    })
 }
 
 impl PackWriter {
@@ -128,39 +189,70 @@ impl PackWriter {
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_micros() as u64;
-        Self::create_at(&pack_path(dir, id), id)
+        Self::create_at(pack_path(dir, id, 0), id, SEGMENT)
     }
 
-    fn create_at(path: &Path, id: u64) -> Result<Self> {
-        let mut file = BufWriter::with_capacity(1 << 20, File::create_new(path)?);
+    fn create_at(path: PathBuf, id: u64, cap: u64) -> Result<Self> {
+        let mut file = BufWriter::with_capacity(1 << 20, File::create_new(&path)?);
         file.write_all(MAGIC)?;
         Ok(Self {
             file,
             id,
+            segment: 0,
             len: MAGIC.len() as u64,
+            cap,
+            path,
         })
     }
 
-    fn append(dir: &Path, id: u64, len: u64) -> Result<Self> {
-        let file = OpenOptions::new().append(true).open(pack_path(dir, id))?;
+    fn append(dir: &Path, id: u64, end: u64, cap: u64) -> Result<Self> {
+        let (segment, len) = split(end);
+        let path = pack_path(dir, id, segment);
+        let file = OpenOptions::new().append(true).open(&path)?;
         // Longer than the last saved state says: the rest is from a save that never finished.
         file.set_len(len)?;
         Ok(Self {
             file: BufWriter::with_capacity(1 << 20, file),
             id,
+            segment,
             len,
+            cap,
+            path,
         })
+    }
+
+    fn next_segment(&mut self) -> Result<()> {
+        self.sync()?;
+        self.segment += 1;
+        let name = pack_path(Path::new(""), self.id, self.segment);
+        self.path.set_file_name(name);
+        // A save that never finished may have left a file of this number.
+        self.file = BufWriter::with_capacity(1 << 20, File::create(&self.path)?);
+        self.file.write_all(MAGIC)?;
+        self.len = MAGIC.len() as u64;
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        self.file.flush()?;
+        self.file.get_ref().sync_data()?;
+        Ok(())
     }
 
     pub fn add(&mut self, shape: &Shape) -> Result<()> {
         let (v, i) = (shape.vertices(), shape.indices());
+        let size = (size_of_val(v) + size_of_val(i)) as u64;
+        if self.len > MAGIC.len() as u64 && self.len.saturating_add(size) > self.cap {
+            self.next_segment()?;
+        }
+        let start = (self.segment << SHIFT) | self.len;
         let at = PackPos {
-            vertices: (self.len, v.len() as u32),
-            indices: (self.len + size_of_val(v) as u64, i.len() as u32),
+            vertices: (start, v.len() as u32),
+            indices: (start + size_of_val(v) as u64, i.len() as u32),
         };
         self.file.write_all(bytemuck::cast_slice(v))?;
         self.file.write_all(bytemuck::cast_slice(i))?;
-        self.len = at.indices.0 + size_of_val(i) as u64;
+        self.len += size;
         // Mapped slices are read as f32 and u64, which must be aligned.
         let pad = self.len.next_multiple_of(16) - self.len;
         self.file.write_all(&[0; 16][..pad as usize])?;
@@ -169,10 +261,10 @@ impl PackWriter {
         Ok(())
     }
 
+    /// Gives the end of what is written, as a place.
     fn finish(mut self) -> Result<u64> {
-        self.file.flush()?;
-        self.file.get_ref().sync_data()?;
-        Ok(self.len)
+        self.sync()?;
+        Ok((self.segment << SHIFT) | self.len)
     }
 }
 
@@ -190,7 +282,8 @@ impl Scratch {
         // Only one merge runs at a time, so this is what a crash left.
         fs::remove_file(&path).ok();
         Ok(Self {
-            pack: PackWriter::create_at(&path, 0)?,
+            // One file without end: it is mapped as a whole.
+            pack: PackWriter::create_at(path.clone(), 0, u64::MAX)?,
             path,
             shapes: vec![],
         })
@@ -304,6 +397,7 @@ impl Project {
             level: level.to_owned(),
             autosave_minutes: 5,
             saved_at: now(),
+            undo_gb: UNDO_GB,
         };
         let (id, len) = (pack.id, pack.finish()?);
         let mut project = Self {
@@ -312,6 +406,7 @@ impl Project {
             pack: id,
             pack_len: len,
             saved_rev: 0,
+            segment_size: SEGMENT,
             on_disk: world.files.clone(),
         };
         project.save(Snapshot::of(world))?;
@@ -349,12 +444,11 @@ impl Project {
             file_changes.insert(*rev, list.collect::<Vec<_>>());
         }
         let on_disk = files::read(&dir.join("level"))?;
-        let file = File::open(pack_path(dir, state.pack))?;
-        if file.metadata()?.len() < state.pack_len {
-            bail!("the geometry file of this project is incomplete");
+        let (segment, len) = split(state.pack_len);
+        if fs::metadata(pack_path(dir, state.pack, segment))?.len() < len {
+            bail!("the geometry files of this project are incomplete");
         }
-        // Sound as long as nobody cuts the file: saves only append, and compacting writes a new file.
-        let map = Arc::new(unsafe { Mmap::map(&file)? });
+        let mut maps = HashMap::new();
 
         let mut names: HashSet<Arc<str>> = HashSet::new();
         let mut intern = |s: &mut Arc<str>| match names.get(s) {
@@ -374,7 +468,7 @@ impl Project {
             .shapes
             .into_iter()
             .map(|r| {
-                Arc::new(Shape {
+                Ok(Arc::new(Shape {
                     name: r.name,
                     parts: r.parts,
                     min: Vec3::from(r.min),
@@ -383,16 +477,12 @@ impl Project {
                     billboard: r.billboard,
                     script: r.script,
                     hash: r.hash,
-                    geometry: Geometry::Mapped {
-                        map: map.clone(),
-                        vertices: r.at.vertices,
-                        indices: r.at.indices,
-                    },
+                    geometry: mapped(&mut maps, dir, state.pack, r.at)?,
                     packed: Mutex::new(Some((state.pack, r.at))),
                     lookup: Default::default(),
-                })
+                }))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let material = |name: &str, json: &str| -> Result<Arc<Material>> {
             Ok(Arc::new(Material::parse(
                 name,
@@ -437,12 +527,15 @@ impl Project {
                 files: file_changes.remove(&c.rev).unwrap_or_default(),
             }));
         }
+        world.undo_bytes = Some(u64::from(settings.undo_gb) << 30);
+        world.trim_history();
         let project = Self {
             dir: dir.to_owned(),
             settings,
             pack: state.pack,
             pack_len: state.pack_len,
             saved_rev: state.rev,
+            segment_size: SEGMENT,
             on_disk,
         };
         Ok((project, world))
@@ -525,30 +618,53 @@ impl Project {
             }
         }
 
-        let live: u64 = shapes.iter().map(|s| size_in_pack(s)).sum();
-        // Not in any pack yet; the others are read from where they are.
-        let mut fresh: HashSet<*const Shape> = HashSet::new();
-        let old = self.pack;
-        let mut pack = match self.pack_len > live * 2 + (256 << 20) {
-            true => PackWriter::create(&self.dir)?,
-            false => PackWriter::append(&self.dir, self.pack, self.pack_len)?,
-        };
-        for s in &shapes {
-            let was = *s.packed.lock();
+        let (active, active_len) = split(self.pack_len);
+        let sizes: HashMap<u64, u64> = (0..=active)
+            .filter_map(|n| {
+                let file = fs::metadata(pack_path(&self.dir, self.pack, n)).ok()?;
+                Some((n, if n == active { active_len } else { file.len() }))
+            })
+            .collect();
+        // The segment of a shape that is already in the files, and will stay readable.
+        let segment_of = |s: &Shape| {
+            let (id, at) = (*s.packed.lock())?;
+            let (n, end) = extent(at);
             // A place past the end is from a save that failed.
-            let known = was.is_some_and(|(id, at)| {
-                let end = at.indices.0 + at.indices.1 as u64 * 4;
-                id == pack.id && (id != self.pack || end <= self.pack_len)
-            });
-            if was.is_none() || matches!(s.geometry, Geometry::Owned { .. }) {
-                fresh.insert(Arc::as_ptr(s));
-            }
-            if !known {
-                pack.add(s)?;
+            (id == self.pack && sizes.get(&n).is_some_and(|&size| end <= size)).then_some(n)
+        };
+        let mut live: HashMap<u64, u64> = HashMap::new();
+        for s in &shapes {
+            if let Some(n) = segment_of(s) {
+                *live.entry(n).or_default() += size_in_pack(s);
             }
         }
-        let id = pack.id;
+        // Mostly dead and not being written any more: what is still used moves to the end.
+        let worn: HashSet<u64> = sizes
+            .iter()
+            .filter(|&(&n, &size)| {
+                (n < active || active_len >= self.segment_size)
+                    && live.get(&n).is_some_and(|&used| used * 2 < size)
+            })
+            .map(|(&n, _)| n)
+            .collect();
+        // Written now; in memory these are read from the files afterwards.
+        let mut fresh: HashSet<*const Shape> = HashSet::new();
+        let mut pack = PackWriter::append(&self.dir, self.pack, self.pack_len, self.segment_size)?;
+        for s in &shapes {
+            let there = segment_of(s).is_some_and(|n| !worn.contains(&n));
+            if !there {
+                pack.add(s)?;
+            }
+            if !there || matches!(s.geometry, Geometry::Owned { .. }) {
+                fresh.insert(Arc::as_ptr(s));
+            }
+        }
+        let (id, last) = (pack.id, pack.segment);
         let len = pack.finish()?;
+        let used: HashSet<u64> = shapes
+            .iter()
+            .map(|s| extent(s.packed.lock().expect("just packed").1).0)
+            .collect();
 
         let records = shapes.iter().map(|s| ShapeRecord {
             name: s.name.clone(),
@@ -606,26 +722,22 @@ impl Project {
         self.settings.level = snap.level;
         self.settings.saved_at = now();
         self.write_settings()?;
-        (self.pack, self.pack_len, self.saved_rev) = (id, len, snap.rev);
-        if old != id {
-            fs::remove_file(pack_path(&self.dir, old)).ok();
+        (self.pack_len, self.saved_rev) = (len, snap.rev);
+        // Only now that no saved state names them. Shapes still in memory keep their mapping.
+        for n in (0..last).filter(|n| !used.contains(n)) {
+            fs::remove_file(pack_path(&self.dir, id, n)).ok();
         }
         shapes.retain(|s| fresh.contains(&Arc::as_ptr(s)));
         if shapes.is_empty() {
             return Ok(vec![]);
         }
-        // Sound for the same reason as in open().
-        let map = Arc::new(unsafe { Mmap::map(&File::open(pack_path(&self.dir, id))?)? });
+        let mut maps = HashMap::new();
         let there = shapes.into_iter().map(|s| {
             let at = s.packed.lock().expect("just packed").1;
-            let new = s.moved(Geometry::Mapped {
-                map: map.clone(),
-                vertices: at.vertices,
-                indices: at.indices,
-            });
-            (s, new)
+            let new = s.moved(mapped(&mut maps, &self.dir, id, at)?);
+            Ok((s, new))
         });
-        Ok(there.collect())
+        there.collect()
     }
 
     pub fn write_settings(&self) -> Result<()> {
@@ -641,7 +753,12 @@ impl Project {
             bail!("{} is not empty", dir.display());
         }
         fs::create_dir_all(dir)?;
-        fs::copy(pack_path(&self.dir, self.pack), pack_path(dir, self.pack))?;
+        for n in 0..=split(self.pack_len).0 {
+            let from = pack_path(&self.dir, self.pack, n);
+            if from.is_file() {
+                fs::copy(from, pack_path(dir, self.pack, n))?;
+            }
+        }
         copy_tree(&self.dir.join("level"), &dir.join("level"))?;
         if self.dir.join(MERGED).is_file() {
             fs::copy(self.dir.join(MERGED), dir.join(MERGED))?;
@@ -708,6 +825,103 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn geometry_is_split_into_segments_and_mostly_dead_ones_are_cleaned_up() {
+        let dir = std::env::temp_dir().join(format!("agentic-segments-{}", std::process::id()));
+        fs::create_dir_all(dir.join("level")).unwrap();
+        let mut w = World {
+            level: "l".into(),
+            ..Default::default()
+        };
+        let mut p = Project::create(&dir, "a", "l", PackWriter::create(&dir).unwrap(), &w).unwrap();
+        // Room for three shapes of these.
+        p.segment_size = 300;
+        let put = |w: &mut World, name: &str, x: f32| {
+            let d = Draft {
+                shapes: vec![(name.into(), Some(shape(name, x)))],
+                ..Default::default()
+            };
+            w.commit("me", "try", d);
+        };
+        let files = |p: &Project| {
+            let there = (0..=split(p.pack_len).0).filter(|&n| pack_path(&dir, p.pack, n).is_file());
+            there.collect::<Vec<_>>()
+        };
+        let save = |p: &mut Project, w: &mut World| {
+            // Without history nothing keeps the old versions.
+            w.history.clear();
+            let saved = p.save(Snapshot::of(w)).unwrap();
+            w.read_from_pack(&saved);
+        };
+        // One save each: a save writes new shapes in no fixed order.
+        for (i, name) in ["a", "b", "c", "d", "e", "f", "g"].into_iter().enumerate() {
+            put(&mut w, name, i as f32);
+            save(&mut p, &mut w);
+        }
+        assert_eq!(files(&p), [0, 1, 2]);
+        let written = |n| {
+            fs::metadata(pack_path(&dir, p.pack, n))
+                .unwrap()
+                .modified()
+                .unwrap()
+        };
+        let untouched = written(1);
+
+        put(&mut w, "a", 10.);
+        save(&mut p, &mut w);
+        assert_eq!(files(&p), [0, 1, 2], "a third dead is kept");
+        put(&mut w, "b", 11.);
+        save(&mut p, &mut w);
+        assert_eq!(files(&p), [1, 2, 3], "c moved on and its segment is gone");
+        let same = fs::metadata(pack_path(&dir, p.pack, 1))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(untouched, same, "a segment that stays is not written");
+
+        let (_, again) = Project::open(&dir).unwrap();
+        for (name, x) in [("a", 10.), ("b", 11.), ("c", 2.), ("d", 3.), ("g", 6.)] {
+            assert_eq!(again.shapes[name].vertices()[0].pos[0], x, "{name}");
+            assert_eq!(w.shapes[name].vertices()[0].pos[0], x, "{name}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_worn_single_file_of_before_segments_is_moved_into_segments() {
+        let dir = std::env::temp_dir().join(format!("agentic-single-{}", std::process::id()));
+        fs::create_dir_all(dir.join("level")).unwrap();
+        let mut w = World {
+            level: "l".into(),
+            ..Default::default()
+        };
+        let mut p = Project::create(&dir, "a", "l", PackWriter::create(&dir).unwrap(), &w).unwrap();
+        let mut put = |p: &mut Project, x: f32| {
+            let d = Draft {
+                shapes: ["a", "b"]
+                    .map(|n| (n.into(), Some(shape(n, x))))
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            };
+            w.commit("me", "try", d);
+            w.history.clear();
+            let saved = p.save(Snapshot::of(&w)).unwrap();
+            w.read_from_pack(&saved);
+        };
+        for x in [1., 2., 3.] {
+            put(&mut p, x);
+        }
+        assert_eq!(split(p.pack_len).0, 0, "all in one file, as before");
+        p.segment_size = 300;
+        put(&mut p, 4.);
+        assert!(!pack_path(&dir, p.pack, 0).exists());
+        let (_, again) = Project::open(&dir).unwrap();
+        assert_eq!(again.shapes["a"].vertices()[0].pos[0], 4.);
+        assert_eq!(again.shapes["b"].vertices()[0].pos[0], 4.);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

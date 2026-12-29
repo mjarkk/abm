@@ -17,7 +17,8 @@ level is only written when you want to play it.
 ## Features
 
 - **One shared world.** All agents work in the same map and may change each other's work. They get a note when somebody
-  else is busy at the same spot, and every change can be undone.
+  else is busy at the same spot, and every change can be undone. Undo keeps up to 4 GB of replaced geometry (`undo_gb`
+  in the project's `project.json`); older changes are forgotten.
 - **Looking is cheap.** A picture from any place takes milliseconds, with the textures, sun and level of detail of the
   game. No build or export is needed to check something.
 - **You see who does what.** Every agent has a colour, a live picture and an outline of its viewpoint in the map. Click

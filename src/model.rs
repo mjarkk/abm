@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -541,7 +541,12 @@ pub struct World {
     pub history: Vec<Arc<Change>>,
     pub rev: u64,
     pub next_id: u64,
+    /// Geometry that only undo still needs may take this many bytes; [`UNDO_GB`] when not set.
+    pub undo_bytes: Option<u64>,
 }
+
+/// How much old geometry a project keeps for undo, unless `undo_gb` in its project.json says otherwise.
+pub const UNDO_GB: u32 = 4;
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -566,6 +571,7 @@ impl World {
             history: vec![],
             rev: self.rev,
             next_id: self.next_id,
+            undo_bytes: self.undo_bytes,
         }
     }
 
@@ -640,12 +646,27 @@ impl World {
             .sum()
     }
 
-    fn trim_history(&mut self) {
+    /// Forgets the oldest changes when the history lists too much, or holds too much geometry that is gone from the map.
+    pub fn trim_history(&mut self) {
         const ITEMS: usize = 400_000;
-        let mut kept = 0;
+        let most = self.undo_bytes.unwrap_or(u64::from(UNDO_GB) << 30);
+        // Where the geometry is; several shapes may share it.
+        let place = |s: &Shape| match *s.packed.lock() {
+            Some((pack, at)) => (pack, at.vertices.0),
+            None => (u64::MAX, s.vertices().as_ptr() as u64),
+        };
+        let mut seen: HashSet<(u64, u64)> = self.shapes.values().map(|s| place(s)).collect();
+        let (mut kept, mut old) = (0, 0);
         let from = self.history.iter().rposition(|c| {
             kept += c.objects.len() + c.shapes.len() + 1;
-            kept > ITEMS
+            for (_, before, after) in &c.shapes {
+                for s in before.iter().chain(after) {
+                    if seen.insert(place(s)) {
+                        old += (size_of_val(s.vertices()) + size_of_val(s.indices())) as u64;
+                    }
+                }
+            }
+            kept > ITEMS || old > most
         });
         if let Some(from) = from.filter(|from| from + 1 < self.history.len()) {
             self.history.drain(..=from);
@@ -859,6 +880,35 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_keeps_no_more_old_geometry_than_allowed() {
+        let shape = |x: f32| {
+            let v = vec![
+                Vertex {
+                    pos: [x, 0., 0.],
+                    ..Default::default()
+                };
+                3
+            ];
+            Shape::new("s".into(), vec![], v, vec![0, 1, 2], false, None, None)
+        };
+        // Each version is 84 bytes: the one in the map is free, two old ones fit.
+        let mut w = World {
+            undo_bytes: Some(200),
+            ..Default::default()
+        };
+        for x in 0..6 {
+            let d = Draft {
+                shapes: vec![("s".into(), Some(shape(x as f32)))],
+                ..Default::default()
+            };
+            w.commit("me", "try", d);
+        }
+        assert_eq!(w.history.iter().map(|c| c.rev).collect::<Vec<_>>(), [5, 6]);
+        w.undo(6, "me").unwrap();
+        assert_eq!(w.shapes["s"].vertices()[0].pos[0], 4.);
+    }
 
     #[test]
     fn normals_survive_packing() {
