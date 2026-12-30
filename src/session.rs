@@ -67,6 +67,8 @@ pub struct Seen {
     /// Blue, green, red, alpha.
     pub pixels: Arc<Vec<u8>>,
     pub number: u64,
+    /// The agent looked through the eyes of the person at the window: not for external users.
+    pub of_person: bool,
 }
 
 /// What the person at the window has on the screen.
@@ -94,6 +96,8 @@ pub struct Agent {
     pub purpose: Option<String>,
     pub last: Instant,
     pub edits: usize,
+    /// Pictures of the map it got.
+    pub looks: usize,
 }
 
 /// An external user whose token fits.
@@ -819,6 +823,17 @@ impl Session {
         Ok(limits::of(&frozen, &dir))
     }
 
+    /// How much of the map the game has loaded around a car; none when it loads all of it at once.
+    pub fn room(&self) -> Result<Option<stream::Room>> {
+        let world = self.world()?;
+        let dir = self.dir().context("no project is open")?;
+        if limits::at_once(&dir) {
+            return Ok(None);
+        }
+        let frozen = world.read().frozen();
+        Ok(stream::room(&frozen, stream::Budget::default()))
+    }
+
     pub fn save(&self) -> Result<f32> {
         let world = self.world()?;
         let mut slot = self.project.lock();
@@ -1080,6 +1095,7 @@ impl Session {
             purpose: None,
             last: Instant::now(),
             edits: 0,
+            looks: 0,
         });
         a.doing = doing.into();
         if edits > 0 {
@@ -1092,7 +1108,14 @@ impl Session {
     }
 
     /// Returns the number of the picture.
-    pub fn saw(&self, name: &str, view: &View, picture: &Picture, part: [f32; 4]) -> u64 {
+    pub fn saw(
+        &self,
+        name: &str,
+        view: &View,
+        picture: &Picture,
+        part: [f32; 4],
+        of_person: bool,
+    ) -> u64 {
         let number = self.counter.fetch_add(1, Ordering::Relaxed);
         let seen = Arc::new(Seen {
             camera: view.camera,
@@ -1101,6 +1124,7 @@ impl Session {
             height: picture.height,
             pixels: Arc::new(picture.pixels.clone()),
             number,
+            of_person,
         });
         let mut agents = self.agents.lock();
         // A picture is megabytes, and anyone may call themself by a new name every time.
@@ -1118,6 +1142,7 @@ impl Session {
         }
         if let Some(a) = agents.get_mut(name) {
             a.seen = Some(seen);
+            a.looks += 1;
             a.sights.push_back(Sight {
                 number,
                 camera: view.camera,

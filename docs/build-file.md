@@ -49,7 +49,8 @@ One for each part and material, in world coordinates, as large as you like: they
 | `layer` | parts with another layer never share a shape |
 | `fields` | other BeamNG fields for the objects |
 
-Every material of every shape takes one of the game's material slots. Squares are 1024 m, and smaller only where a material has
+Every material of every shape takes one of the game's material slots, until export joins them (README, "Large maps load by
+distance"). Squares are 1024 m, and smaller only where a material has
 many triangles. Parts with another `group`, `layer`, `solid`, `reach` or `fields` do not share shapes, so use few of these.
 
 ## shapes: models placed more than once

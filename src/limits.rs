@@ -152,15 +152,19 @@ fn some(all: &[String]) -> String {
     list
 }
 
+/// A level with a script of its own cannot be loaded by distance: all of it is loaded at once. `dir` is that of the project.
+pub fn at_once(dir: &Path) -> bool {
+    let script = std::fs::read(dir.join("level").join(labels::SCRIPT_FILE));
+    script.is_ok_and(|s| !s.starts_with(labels::SCRIPT_MARK.as_bytes()))
+}
+
 /// Reads the headers of the textures, so hand it a `World::frozen()` and not the locked world.
 pub fn of(world: &World, dir: &Path) -> Limits {
     let mut out = Limits {
         slots: world.slots(),
         ..Default::default()
     };
-    // A level with a script of its own cannot be loaded by distance: all of it is loaded at once.
-    let script = std::fs::read(dir.join("level").join(labels::SCRIPT_FILE));
-    let at_once = script.is_ok_and(|s| !s.starts_with(labels::SCRIPT_MARK.as_bytes()));
+    let at_once = at_once(dir);
     if at_once && out.slots > SLOTS {
         out.warnings.push(format!(
             "the map takes {} material slots, the maximum is {SLOTS}: use fewer materials per model, or share them",

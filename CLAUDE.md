@@ -18,7 +18,8 @@ An open window then offers to restart. Never stop or restart it yourself: agents
 - `model.rs` world, objects, shapes, changes and undo; `store.rs` project folder on disk; `library.rs` where the program keeps
   all projects; `users.rs` external users of a project; `backup.rs` backups and their copy on another
   computer; `limits.rs` what BeamNG can take; `level.rs` import and export;
-  `stream.rs` splits a map too large for the game, `beamng/stream.lua` loads it by distance, `far.rs` what is seen beyond;
+  `stream.rs` splits a map too large for the game, `beamng/stream.lua` loads it by distance, `far.rs` what is seen beyond,
+  `join.rs` joins what stands there once per loading square, for material slots run out first;
   `merge.rs` adds a level to the open project (long work on `World::frozen()`, only the commit locks the world);
   `assemble.rs` the same for a build file (docs/build-file.md); `simplify.rs` versions for far away
 - `labels.rs` names of streets, areas and spots, kept as one of those files
@@ -32,8 +33,10 @@ An open window then offers to restart. Never stop or restart it yourself: agents
   external users); `edit.rs`, `build.rs` (Lua shapes), `check.rs`
 - `desktop.rs` installing, restarting and ending, for Linux and macOS; `render/macos.rs` memory and running programs on macOS.
   There GPUI ends the process inside `run`: what must happen at the end goes in `fit_into_macos` in `ui.rs`
+- `web.rs` the web view of external users (`web/` is its page): served with their MCP server, pictures only, within the
+  fixed limit of upload. Over a WebSocket, where the page sends its token first; `video.rs` makes the H.264 of it
 - `picker.rs` the small window that asks for a project; only its choice starts the MCP servers. `ui.rs` the window of the
-  open project; `overlay.rs` roads, viewpoints and outlines drawn into the world
+  open project, `ui/config.rs` its Config page; `overlay.rs` roads, viewpoints and outlines drawn into the world
 
 ## Rules
 

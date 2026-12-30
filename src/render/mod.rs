@@ -49,6 +49,26 @@ impl Camera {
         }
     }
 
+    /// From above and behind a place, at an angle.
+    pub fn looking_at(at: Vec3) -> Self {
+        Self {
+            eye: at + Vec3::new(-60., -90., 55.),
+            at,
+            fov: 60.,
+            flat: None,
+        }
+    }
+
+    /// Where one who opens the map begins: at a spawn point.
+    pub fn start(world: &World) -> Self {
+        let spawn = world
+            .objects
+            .values()
+            .find(|o| &*o.class == "SpawnSphere")
+            .map(|o| o.position());
+        Self::looking_at(spawn.unwrap_or_default())
+    }
+
     /// Right, up and forward.
     pub fn axes(&self) -> (Vec3, Vec3, Vec3) {
         let forward = (self.at - self.eye).normalize_or(Vec3::Y);

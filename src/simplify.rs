@@ -18,6 +18,11 @@ pub fn detail_at(radius: f32, distance: f32) -> i32 {
     ((SCREEN * radius / (radius + distance)) as i32).max(2)
 }
 
+/// The other way round: how many metres from the middle of a shape a level with this detail number is in use.
+pub fn in_use_until(radius: f32, detail: i32) -> f32 {
+    SCREEN * radius / detail as f32
+}
+
 /// From how far a loose part this thick cannot be seen any more.
 pub fn seen_until(thickness: f32) -> f32 {
     thickness * SCREEN / 1.5 / THINNEST

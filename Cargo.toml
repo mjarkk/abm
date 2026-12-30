@@ -31,7 +31,7 @@ pollster = "0.4"
 postcard = { version = "1", features = ["use-std"] }
 rayon = "1"
 rmcp = { version = "3", features = ["server", "macros", "transport-streamable-http-server"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 schemars = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
@@ -40,6 +40,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync",
 wgpu = "31.0.1"
 meshopt = "0.7.0"
 bcdec_rs = "0.2.1"
+openh264 = "0.9.10"
+openh264-sys2 = "0.9.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = "0.38"

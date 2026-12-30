@@ -1,6 +1,7 @@
 //! The tools agents work with, served over HTTP on this computer only, twice: `/mcp` is for the person's own agents and
 //! needs no password; `/remote/mcp`, on the port after it, is for external users of a project, who show their token and get
-//! only what stays inside that project. Two ports, so that a tunnel to the second one can never reach the first.
+//! only what stays inside that project. Two ports, so that a tunnel to the second one can never reach the first. The second one
+//! has the web view of `web.rs` too.
 
 use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
@@ -14,6 +15,7 @@ use axum::extract::{Request, State};
 use axum::http::{StatusCode, header, request::Parts};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
+use axum::serve::ListenerExt as _;
 use base64::Engine as _;
 use futures::StreamExt as _;
 use glam::Vec3;
@@ -47,6 +49,7 @@ use crate::overlay;
 use crate::render::{Camera, Mode, Picture, View};
 use crate::session::{BuildFile, Remote, Session};
 use crate::users::Bytes;
+use crate::web;
 
 pub const PORT: u16 = 47800;
 
@@ -66,7 +69,8 @@ Ground, roads and buildings from the imported level are large merged pieces. `cu
 that you can delete, move or replace with a `shape` you script.
 BeamNG has limits: textures with sides that are powers of two from 16 to 4096, and only so much video memory, mesh memory and \
 material slots (one for each material of each model). A map that needs more meshes or slots than the game holds at once is \
-loaded by distance in the game, so it still works; fewer materials and triangles per model let it load further. A line that \
+joined on export and loaded by distance in the game, so it still works; materials that the area has already, copies of one \
+model and fewer triangles let it load further. A line that \
 starts with `WARNING:` in an answer means the map is over or near a limit: tell your user when you first see it and when it gets worse, and keep your own work from adding to it.
 "
     };
@@ -707,15 +711,10 @@ fn encoded(p: &Picture, photo: Option<image::RgbImage>, small: bool) -> Result<C
         }
     };
     let (out, mime) = if small {
-        // The fourth byte of a drawn pixel says nothing about how see-through it is.
-        let rgb: Vec<u8> = pixels
-            .chunks_exact(4)
-            .flat_map(|c| [c[2], c[1], c[0]])
-            .collect();
-        let out = webp::Encoder::from_rgb(&rgb, width, height)
-            .encode_simple(false, WEBP_QUALITY)
-            .map_err(|e| anyhow!("cannot make a WebP picture: {e:?}"))?;
-        (out.to_vec(), "image/webp")
+        (
+            webp(&pixels, width, height, (WEBP_QUALITY, 4))?,
+            "image/webp",
+        )
     } else {
         let mut out = vec![];
         jpeg_encoder::Encoder::new(&mut out, 85).encode(
@@ -730,6 +729,27 @@ fn encoded(p: &Picture, photo: Option<image::RgbImage>, small: bool) -> Result<C
         base64::engine::general_purpose::STANDARD.encode(out),
         mime,
     ))
+}
+
+/// `how` is the quality and the effort, 0 to 6: more takes several times as long for a somewhat smaller picture.
+pub(crate) fn webp(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    (quality, effort): (f32, i32),
+) -> Result<Vec<u8>> {
+    // The fourth byte of a drawn pixel says nothing about how see-through it is.
+    let rgb: Vec<u8> = bgra
+        .chunks_exact(4)
+        .flat_map(|c| [c[2], c[1], c[0]])
+        .collect();
+    let mut how = webp::WebPConfig::new().map_err(|_| anyhow!("no WebP on this computer"))?;
+    how.quality = quality;
+    how.method = effort;
+    let out = webp::Encoder::from_rgb(&rgb, width, height)
+        .encode_advanced(&how)
+        .map_err(|e| anyhow!("cannot make a WebP picture: {e:?}"))?;
+    Ok(out.to_vec())
 }
 
 /// First and last pixel of a part (left, top, right, bottom from 0 to 1) along both sides.
@@ -930,12 +950,11 @@ fn project(s: &Arc<Session>, a: ProjectArgs) -> Answer {
             let w = world.read();
             out.push(format!("open: {name} (level {})", w.level));
             out.push(format!(
-                "{} objects, {} models, {} materials, {} material slots{}, change number {}, {}",
+                "{} objects, {} models, {} materials, {} material slots, change number {}, {}",
                 w.objects.len(),
                 w.shapes.len(),
                 w.materials.len(),
                 w.slots(),
-                slots_note(w.slots()),
                 w.rev,
                 if unsaved {
                     "unsaved changes"
@@ -948,6 +967,9 @@ fn project(s: &Arc<Session>, a: ProjectArgs) -> Answer {
             if let Some(newest) = s.backups().first() {
                 let minutes = backup::age(newest).as_secs() / 60;
                 out.push(format!("last backup {minutes} min ago"));
+            }
+            if let Ok(Some(room)) = s.room() {
+                out.push(room.to_string());
             }
             // Not why: that names the other computer, and external users read this too.
             if s.send_failed().is_some() {
@@ -1253,7 +1275,9 @@ fn describe_merge(m: &Merged) -> String {
 fn slots_note(slots: usize) -> String {
     match slots > SLOTS {
         true => {
-            format!(" (more than the {SLOTS} it holds at once: the game loads the map by distance)")
+            format!(
+                " (more than the {SLOTS} the game holds at once: export joins what it can, and the game loads by distance)"
+            )
         }
         false => format!(" of {SLOTS}"),
     }
@@ -1486,7 +1510,13 @@ fn look(s: &Session, a: LookArgs) -> Answer {
         .transpose()?;
     let mut picture = s.renderer.draw(view.clone())?;
     let (coarser, simpler) = (picture.stats.coarser, picture.stats.simpler);
-    let number = s.saw(&a.agent, &view, &picture_part(&picture, part), part);
+    let number = s.saw(
+        &a.agent,
+        &view,
+        &picture_part(&picture, part),
+        part,
+        eyes.is_some(),
+    );
     for (t, x, y) in &numbers {
         overlay::write(&mut picture, t, *x, *y, [255, 235, 120]);
     }
@@ -2585,9 +2615,15 @@ fn router(session: Arc<Session>, remote: bool) -> axum::Router {
         config,
     );
     match remote {
-        true => axum::Router::new()
-            .route_service("/remote/mcp", service)
-            .layer(middleware::from_fn_with_state(session, with_token)),
+        true => {
+            let (asked, watched) = web::api(session.clone());
+            axum::Router::new()
+                .route_service("/remote/mcp", service)
+                .merge(asked)
+                .route_layer(middleware::from_fn_with_state(session, with_token))
+                .merge(watched)
+                .merge(web::pages())
+        }
         false => axum::Router::new()
             .route_service("/mcp", service)
             .layer(middleware::from_fn(only_here)),
@@ -2661,7 +2697,10 @@ pub fn serve(session: Arc<Session>, port: u16) -> Result<Servers> {
                 .build();
             let run = async move {
                 if let Some(listener) = remote {
-                    let listener = tokio::net::TcpListener::from_std(listener)?;
+                    // Without this the end of a picture waits until the browser has confirmed its start.
+                    let listener = tokio::net::TcpListener::from_std(listener)?.tap_io(|to| {
+                        to.set_nodelay(true).ok();
+                    });
                     let app = router(session.clone(), true);
                     tokio::spawn(async move {
                         if let Err(e) = axum::serve(listener, app).await {
