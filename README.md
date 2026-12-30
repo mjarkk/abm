@@ -152,6 +152,20 @@ claude mcp add --transport http beamng-maps http://127.0.0.1:47801/remote/mcp --
 - Not guarded: they can fill your disk, wear out the undo history with large changes, undo your changes, and build
   something heavy enough to stall the graphics card. Back up before you let someone in.
 
+Their own programs, such as a game in a browser, can fetch the map as meshes with the same token. These only read, and like
+the tools they work while the project is open:
+
+| `GET` on the same server | Answer |
+|---|---|
+| `/remote/area/<x>/<y>/<detail>` | What stands in one square of 128 m; square 0, 0 begins at the origin. Models placed more than once come as a name and a list of places |
+| `/remote/model/<detail>/<name>` | One model |
+| `/remote/texture/<side>/<material>` | The colour picture of a material with its opacity, as WebP of at most 1024 pixels |
+
+`<detail>` is the size in pixels from which the level of detail is chosen: 1000 for close by, 50 for far away. Meshes are
+`ABM1`, the length of a JSON head, that head, vertices (position, octahedral normal as two 16 bit numbers, texture
+coordinates; 24 bytes) and 32 bit indices, all little-endian. The head lists the parts with their materials. Send the `ETag`
+back as `If-None-Match` to get a square only when it changed.
+
 Beside each user the window shows what they sent and received on the last three days they were active. It counts what
 the requests and answers hold, without HTTP headers, so a tunnel reports a little more. It is kept in `traffic.json` of
 the project.

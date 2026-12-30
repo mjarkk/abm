@@ -1,3 +1,4 @@
+pub mod areas;
 pub mod assemble;
 pub mod backup;
 pub mod build;

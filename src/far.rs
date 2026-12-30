@@ -94,16 +94,16 @@ fn srgb(c: f32) -> u8 {
     (c * 255.0).round() as u8
 }
 
-/// Width, height and pixels of a small version of a picture file.
-fn pixels(path: &Path) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+/// Width, height and pixels of a picture file, in a version of at most `most` pixels wide and high.
+pub fn pixels(path: &Path, most: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if path
         .extension()
         .is_none_or(|e| !e.eq_ignore_ascii_case("dds"))
     {
         let mut small = image::open(path).ok()?;
         // Only ever smaller: making a picture larger would blend what is seen with what is not.
-        if small.width().max(small.height()) > PICTURE_SIDE {
-            small = small.thumbnail(PICTURE_SIDE, PICTURE_SIDE);
+        if small.width().max(small.height()) > most {
+            small = small.thumbnail(most, most);
         }
         let small = small.to_rgba8();
         let (width, height) = small.dimensions();
@@ -134,7 +134,7 @@ fn pixels(path: &Path) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     };
     let bytes = |w: u32, h: u32| (w.div_ceil(side) * h.div_ceil(side)) as usize * size;
     for _ in 1..levels {
-        if width.max(height) <= PICTURE_SIDE {
+        if width.max(height) <= most {
             break;
         }
         at += bytes(width, height);
@@ -171,7 +171,9 @@ fn look(world: &World, root: &Path, m: &Material) -> Option<Look> {
     }
     let factor = [m.color[0], m.color[1], m.color[2]];
     let file = m.base.as_deref().and_then(|p| world.local_path(p));
-    let Some((mut width, mut height, found)) = file.and_then(|p| pixels(&root.join(p))) else {
+    let Some((mut width, mut height, found)) =
+        file.and_then(|p| pixels(&root.join(p), PICTURE_SIDE))
+    else {
         // Without a picture the factor is the colour; a picture that the game brings itself leaves a middle grey.
         let grey = if m.base.is_some() { 0.2 } else { 1.0 };
         return Some(Look::plain(factor.map(|f| srgb(f * grey))));

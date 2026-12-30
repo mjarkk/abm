@@ -28,6 +28,7 @@ An open window then offers to restart. Never stop or restart it yourself: agents
   `card.rs` how much video memory this program may have, together with other copies, the game and the desktop: a full card froze
   the whole desktop once. `gpu.rs` lists what a picture needs before it loads it: only the drawn level of detail, textures only as
   large as anyone sees
+- `areas.rs` the map as meshes per square, which programs of external users fetch over HTTP
 - `session.rs` the open project, agents and autosave; `mcp.rs` the tools, and the two servers (yours, and the one for
   external users); `edit.rs`, `build.rs` (Lua shapes), `check.rs`
 - `desktop.rs` installing, restarting and ending, for Linux and macOS; `render/macos.rs` memory and running programs on macOS.

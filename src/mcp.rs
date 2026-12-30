@@ -1,6 +1,7 @@
 //! The tools agents work with, served over HTTP on this computer only, twice: `/mcp` is for the person's own agents and
 //! needs no password; `/remote/mcp`, on the port after it, is for external users of a project, who show their token and get
-//! only what stays inside that project. Two ports, so that a tunnel to the second one can never reach the first.
+//! only what stays inside that project. Two ports, so that a tunnel to the second one can never reach the first. Beside
+//! `/remote/mcp`, with the same token, programs of those users can fetch the map as meshes: see `areas.rs`.
 
 use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
@@ -10,10 +11,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::body::Body;
-use axum::extract::{Request, State};
-use axum::http::{StatusCode, header, request::Parts};
+use axum::extract::{Extension, Path as Named, Request, State};
+use axum::http::{HeaderMap, StatusCode, header, request::Parts};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use base64::Engine as _;
 use futures::StreamExt as _;
 use glam::Vec3;
@@ -32,6 +34,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 
+use crate::areas;
 use crate::assemble::{Assembled, Cleared, Lost};
 use crate::backup;
 use crate::build::{COLOR_PICTURE, SCRIPT_HELP, color_material, is_color, run_script};
@@ -42,7 +45,7 @@ use crate::geom::{Caster, Hit};
 use crate::labels;
 use crate::limits::SLOTS;
 use crate::merge::Merged;
-use crate::model::{Draft, Material, Object, World, now};
+use crate::model::{Draft, Fnv, Material, Object, World, now};
 use crate::overlay;
 use crate::render::{Camera, Mode, Picture, View};
 use crate::session::{BuildFile, Remote, Session};
@@ -2517,7 +2520,7 @@ async fn only_here(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-/// In front of `/remote/mcp`.
+/// In front of `/remote/mcp` and the downloads.
 async fn with_token(
     State(session): State<Arc<Session>>,
     mut request: Request,
@@ -2567,6 +2570,104 @@ fn counted(body: Body, session: Arc<Session>, who: Remote, sent: bool) -> Body {
     }))
 }
 
+#[derive(Clone)]
+struct Downloads {
+    session: Arc<Session>,
+    turns: Arc<Semaphore>,
+}
+
+impl Downloads {
+    /// `make` gives the tag of the answer, and the answer unless the caller has the one with that tag.
+    async fn answer(
+        self,
+        who: Remote,
+        headers: HeaderMap,
+        kind: &'static str,
+        make: impl FnOnce(&Session, &str) -> Result<(String, Option<Vec<u8>>)> + Send + 'static,
+    ) -> Response {
+        let known = headers.get(header::IF_NONE_MATCH);
+        let known = known.and_then(|h| h.to_str().ok()).unwrap_or("");
+        let known = known.trim_start_matches("W/").to_owned();
+        let turn = self.turns.acquire_owned().await.ok();
+        let session = self.session;
+        session.asked();
+        let done = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let _call = session.call()?;
+            let _held = session.hold_for(&who)?;
+            make(&session, &known)
+        });
+        let made = done.await.map_err(|e| anyhow!("it crashed: {e}"));
+        match made.and_then(|m| m) {
+            Ok((tag, Some(bytes))) => {
+                let about = [
+                    (header::CONTENT_TYPE, kind.to_owned()),
+                    (header::ETAG, tag),
+                    (header::CACHE_CONTROL, "private, no-cache".to_owned()),
+                ];
+                (about, bytes).into_response()
+            }
+            Ok((tag, None)) => (StatusCode::NOT_MODIFIED, [(header::ETAG, tag)]).into_response(),
+            Err(e) => (StatusCode::NOT_FOUND, format!("{e:#}")).into_response(),
+        }
+    }
+
+    async fn mesh(
+        self,
+        who: Remote,
+        headers: HeaderMap,
+        what: impl FnOnce(&World) -> Result<areas::Request> + Send + 'static,
+    ) -> Response {
+        let make = move |s: &Session, known: &str| {
+            let world = s.world()?;
+            let wanted = what(&world.read())?;
+            let new = (wanted.tag != known).then(|| wanted.answer());
+            Ok((wanted.tag, new))
+        };
+        self.answer(who, headers, "application/octet-stream", make)
+            .await
+    }
+}
+
+async fn area(
+    State(downloads): State<Downloads>,
+    Extension(who): Extension<Remote>,
+    Named((x, y, detail)): Named<(i32, i32, i32)>,
+    headers: HeaderMap,
+) -> Response {
+    let what = move |w: &World| Ok(areas::square(w, x, y, detail));
+    downloads.mesh(who, headers, what).await
+}
+
+async fn model(
+    State(downloads): State<Downloads>,
+    Extension(who): Extension<Remote>,
+    Named((detail, name)): Named<(i32, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let what = move |w: &World| areas::model(w, &name, detail);
+    downloads.mesh(who, headers, what).await
+}
+
+async fn texture(
+    State(downloads): State<Downloads>,
+    Extension(who): Extension<Remote>,
+    Named((side, name)): Named<(u32, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let make = move |s: &Session, known: &str| {
+        let root = s.dir().context("no project is open")?.join("level");
+        let files = areas::picture_files(&s.world()?.read(), &root, &name)?;
+        let bytes = areas::picture(&files, side)?;
+        let mut tag = Fnv::default();
+        tag.write(&bytes);
+        let tag = format!("\"{:016x}\"", tag.0);
+        let new = (tag != known).then_some(bytes);
+        Ok((tag, new))
+    };
+    downloads.answer(who, headers, "image/webp", make).await
+}
+
 fn router(session: Arc<Session>, remote: bool) -> axum::Router {
     // Web pages in a browser must not reach the tools. Behind a tunnel the server for external users has the tunnel's name,
     // which is not known here; the token is what guards it.
@@ -2587,6 +2688,13 @@ fn router(session: Arc<Session>, remote: bool) -> axum::Router {
     match remote {
         true => axum::Router::new()
             .route_service("/remote/mcp", service)
+            .route("/remote/area/{x}/{y}/{detail}", get(area))
+            .route("/remote/model/{detail}/{*name}", get(model))
+            .route("/remote/texture/{side}/{*name}", get(texture))
+            .with_state(Downloads {
+                session: session.clone(),
+                turns: Arc::new(Semaphore::new(GUEST_TURNS)),
+            })
             .layer(middleware::from_fn_with_state(session, with_token)),
         false => axum::Router::new()
             .route_service("/mcp", service)

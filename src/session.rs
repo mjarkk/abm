@@ -1205,6 +1205,62 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
+    #[test]
+    fn external_users_fetch_squares_of_the_map_with_their_token_only() {
+        use std::io::{Read as _, Write as _};
+        let root = std::env::temp_dir().join(format!("agentic-areas-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let library = Library::at(root.clone());
+        let dir = library.new_dir("village").unwrap();
+        std::fs::create_dir_all(dir.join("level")).unwrap();
+        let pack = crate::store::PackWriter::create(&dir).unwrap();
+        Project::create(&dir, "village", "l", pack, &World::default()).unwrap();
+        let s = Session::start_in(Role::Server, library).unwrap();
+        s.open(&dir).unwrap();
+        let token = s.add_user("guest").unwrap();
+        let script = "mat('m') quad({0,0,0},{9,0,0},{9,9,0},{0,9,0},{0,0,1,1})";
+        let none = serde_json::json!({});
+        let floor =
+            crate::build::run_script("a/floor".into(), script, &none, Vec3::ZERO, None, &|_| true);
+        let draft = crate::model::Draft {
+            shapes: vec![("a/floor".into(), Some(floor.unwrap()))],
+            ..Default::default()
+        };
+        s.world().unwrap().write().commit("a", "", draft);
+        let servers = crate::mcp::serve(s.clone(), 0).unwrap();
+        let address = servers.addresses.remote.clone().unwrap();
+        let address = address
+            .trim_start_matches("http://")
+            .trim_end_matches("/remote/mcp")
+            .to_owned();
+        let ask = |path: &str, headers: &str| {
+            let mut to = std::net::TcpStream::connect(&address).unwrap();
+            let request =
+                format!("GET {path} HTTP/1.0\r\nHost: x\r\nConnection: close\r\n{headers}\r\n");
+            to.write_all(request.as_bytes()).unwrap();
+            let mut answer = vec![];
+            to.read_to_end(&mut answer).unwrap();
+            let at = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8(answer[..at].to_vec()).unwrap();
+            (head, answer[at + 4..].to_vec())
+        };
+        let own = format!("Authorization: Bearer {token}\r\n");
+        for path in ["/remote/area/0/0/100", "/remote/texture/64/m"] {
+            assert!(ask(path, "").0.contains(" 401 "), "{path}");
+        }
+        for path in ["/remote/area/0/0/100", "/remote/model/100/a/floor"] {
+            let (head, body) = ask(path, &own);
+            assert!(head.contains(" 200 "), "{path}: {head}");
+            assert_eq!(&body[..4], crate::areas::MAGIC);
+            let tag = head.lines().find_map(|l| l.strip_prefix("etag: ")).unwrap();
+            let again = format!("{own}If-None-Match: {tag}\r\n");
+            assert!(ask(path, &again).0.contains(" 304 "), "{path}");
+        }
+        assert!(ask("/remote/texture/64/m", &own).0.contains(" 404 "));
+        s.leave(move || drop(servers)).unwrap();
+        std::fs::remove_dir_all(root).ok();
+    }
+
     fn view() -> View {
         View {
             camera: Camera::above(0.0, 0.0, 0.0, 10.0),
