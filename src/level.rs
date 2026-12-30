@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::dae;
+use crate::join::Joined;
 use crate::labels;
 use crate::model::{Fnv, Material, Object, Shape, World, now};
 use crate::store::{PackWriter, Project, merged_files};
@@ -444,6 +445,7 @@ pub fn export_with(
 
     enum Source<'a> {
         Shape(&'a Shape),
+        Joined(&'a Joined<'a>),
         Text(String),
         Copy(PathBuf),
         Bytes(Vec<u8>),
@@ -466,6 +468,13 @@ pub fn export_with(
         jobs.insert(
             s.name.to_string(),
             (format!("{:016x}", s.hash), Source::Shape(s)),
+        );
+    }
+
+    for j in plan.iter().flat_map(|p| &p.joined) {
+        jobs.insert(
+            j.name.clone(),
+            (format!("{:016x}", j.print()), Source::Joined(j)),
         );
     }
 
@@ -590,6 +599,7 @@ pub fn export_with(
             fs::create_dir_all(target.parent().unwrap_or(out))?;
             match source {
                 Source::Shape(s) => fs::write(&target, dae::write(s))?,
+                Source::Joined(j) => fs::write(&target, dae::write(&j.shape()))?,
                 Source::Text(t) => fs::write(&target, t)?,
                 Source::Bytes(b) => fs::write(&target, b)?,
                 Source::Copy(from) => {

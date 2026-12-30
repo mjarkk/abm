@@ -186,7 +186,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         add(&dir, "alice").unwrap();
         let more = |user: &str, day: &str, sent, received| {
-            let days = BTreeMap::from([(day.to_owned(), Bytes { sent, received })]);
+            let bytes = Bytes { sent, received };
+            let days = BTreeMap::from([(day.to_owned(), bytes)]);
             add_traffic(&dir, BTreeMap::from([(user.to_owned(), days)])).unwrap();
         };
         more("alice", "2026-12-28", 1, 2);

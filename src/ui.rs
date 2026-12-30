@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -9,27 +9,28 @@ use gpui::{prelude::FluentBuilder as _, *};
 use parking_lot::Mutex;
 
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, Root, Selectable as _, Sizable as _, Theme,
-    ThemeMode, TitleBar,
+    ActiveTheme as _, Icon, Root, Selectable as _, Sizable as _, Theme, ThemeMode, TitleBar,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
+    popover::Popover,
     scroll::ScrollableElement as _,
     tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName;
 
-use crate::backup;
 use crate::desktop;
 use crate::labels;
 use crate::mcp::{self, Addresses, Servers};
-use crate::model::now;
 use crate::overlay;
 use crate::picker;
 use crate::render::{Camera, Mode, Picture, View, game_runs};
 use crate::session::{Agent, Eyes, Session};
-use crate::users;
+
+mod config;
 
 /// Often enough to see edits come in, rare enough to cost nothing when nobody works.
 pub(crate) const LOOK_FOR_CHANGES: Duration = Duration::from_millis(150);
@@ -37,10 +38,12 @@ const WIDEST_IN_MOTION: f32 = 1600.0;
 const WIDEST: f32 = 3440.0;
 /// The list goes to two columns when it is this many times longer than what fits.
 const TWO_COLUMNS_FROM: f32 = 2.5;
-const CARD_TEXT: f32 = 74.0;
-const CAPTION: f32 = 48.0;
+const CARD_TEXT: f32 = 50.0;
+const CAPTION: f32 = 56.0;
 const GAP: f32 = 8.0;
-const AUTOSAVE_CHOICES: [u32; 6] = [0, 1, 2, 5, 10, 30];
+/// How long a message stays over the window, and the speed of flying after it was scrolled.
+const NOTICE: Duration = Duration::from_secs(8);
+const SPED: Duration = Duration::from_millis(1500);
 /// An agent that did something so lately is at work: going back asks first.
 const AT_WORK: Duration = Duration::from_secs(120);
 
@@ -175,91 +178,22 @@ struct Label {
     outside: bool,
 }
 
-/// `4.2 MB`.
-fn amount(bytes: u64) -> String {
-    let (mut n, mut unit) = (bytes as f64, "B");
-    for next in ["KB", "MB", "GB", "TB"] {
-        if n < 1024.0 {
-            break;
-        }
-        (n, unit) = (n / 1024.0, next);
-    }
-    match unit {
-        "B" | "KB" => format!("{n:.0} {unit}"),
-        _ => format!("{n:.1} {unit}"),
-    }
-}
-
-/// `2026-12-09` -> `9 Dec`.
-fn short_day(day: &str) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let number = |at| day.get::<std::ops::Range<usize>>(at)?.parse::<usize>().ok();
-    let month = number(5..7).and_then(|m| MONTHS.get(m.checked_sub(1)?));
-    match (number(8..10), month) {
-        (Some(d), Some(month)) => format!("{d} {month}"),
-        _ => day.to_owned(),
-    }
-}
-
-/// Bars of what a user sent and received on the last three days with any of it, the latest at the right.
-fn traffic_graph(
-    days: Option<&BTreeMap<String, users::Bytes>>,
-    (up, down): (Hsla, Hsla),
-    muted: Hsla,
-) -> Div {
-    const HIGH: f32 = 44.0;
-    let graph = v_flex().w(px(240.)).flex_shrink_0().gap_1().text_xs();
-    let mut last: Vec<_> = days.into_iter().flatten().rev().take(3).collect();
-    last.reverse();
-    if last.is_empty() {
-        return graph.child(div().text_color(muted).child("No data yet"));
-    }
-    let both = last.iter().flat_map(|(_, b)| [b.sent, b.received]);
-    let most = both.max().unwrap_or_default().max(1) as f32;
-    let bar = |bytes: u64, color: Hsla| {
-        // What is there at all can be seen.
-        let high = match bytes {
-            0 => 0.0,
-            n => (n as f32 / most * HIGH).max(2.0),
-        };
-        div().w(px(14.)).h(px(high)).rounded_t_sm().bg(color)
-    };
-    let columns = last.into_iter().map(|(day, bytes)| {
-        v_flex()
-            .flex_1()
-            .items_center()
-            .child(
-                h_flex()
-                    .h(px(HIGH))
-                    .items_end()
-                    .gap_1()
-                    .child(bar(bytes.sent, up))
-                    .child(bar(bytes.received, down)),
-            )
-            .child(div().text_color(muted).child(short_day(day)))
-            .child(div().text_color(up).child(amount(bytes.sent)))
-            .child(div().text_color(down).child(amount(bytes.received)))
-    });
-    graph
-        .child(
-            h_flex()
-                .justify_center()
-                .gap_3()
-                .child(div().text_color(up).child("sent"))
-                .child(div().text_color(down).child("received")),
-        )
-        .child(h_flex().items_start().children(columns))
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Watching {
     Agents,
     Map,
-    Users,
-    Backups,
+    Config,
 }
+
+/// What the program last had to say, over the window until it was read or is old.
+struct Notice {
+    text: String,
+    since: Instant,
+    gone: bool,
+}
+
+/// What the views without a map change by: the world, and each agent's picture, rest and edits.
+type News = (u64, Vec<(String, u64, u64, u64)>);
 
 struct Editor {
     session: Arc<Session>,
@@ -309,6 +243,15 @@ struct Editor {
     /// Size of the agents view, and pixels per unit.
     grid: (Size<Pixels>, f32),
     watching: Watching,
+    section: config::Section,
+    /// The explanations of Config that are folded out: of users and of backups.
+    unfolded: [bool; 2],
+    /// The agent last flown to: another click on it follows it.
+    flown: Option<String>,
+    notice: Notice,
+    /// When the speed of flying was last changed.
+    sped: Option<Instant>,
+    news: News,
     copied: bool,
     outdated: bool,
     _tick: Task<()>,
@@ -334,12 +277,12 @@ fn dot(color: [f32; 3]) -> Div {
     div().size_3().flex_none().rounded_full().bg(rgb_of(color))
 }
 
-fn purpose_of(a: &Agent) -> String {
+pub(crate) fn purpose_of(a: &Agent) -> String {
     a.purpose.clone().unwrap_or("nothing changed yet".into())
 }
 
 /// Icon and explanation of what an agent did last.
-fn sign_of(a: &Agent) -> (IconName, String) {
+pub(crate) fn sign_of(a: &Agent) -> (IconName, String) {
     let sign = |icon, text: &str| (icon, text.to_owned());
     match a.doing.as_str() {
         "looking" => sign(IconName::Eye, "Looking"),
@@ -358,14 +301,36 @@ fn sign_of(a: &Agent) -> (IconName, String) {
     }
 }
 
+/// When an agent last did something: `now`, `40 s`, `3 min`. Pictures and marks move on every ten seconds, and so does this.
+fn ago(a: &Agent) -> String {
+    match a.last.elapsed().as_secs() {
+        0..10 => "now".into(),
+        s @ 10..60 => format!("{s} s"),
+        s => format!("{} min", s / 60),
+    }
+}
+
+fn totals(a: &Agent) -> String {
+    format!("{} looks and {} edits in total", a.looks, a.edits)
+}
+
+fn counts(a: &Agent) -> Div {
+    let count = |icon, n: usize| {
+        h_flex()
+            .gap_1()
+            .child(Icon::new(icon).xsmall())
+            .child(n.to_string())
+    };
+    h_flex()
+        .flex_none()
+        .gap_2()
+        .child(count(IconName::Eye, a.looks))
+        .child(count(IconName::SquarePen, a.edits))
+}
+
 fn activity(id: (&'static str, usize), a: &Agent, muted: Hsla) -> impl IntoElement + use<> {
     let (icon, text) = sign_of(a);
-    let ago = a.last.elapsed().as_secs();
-    let ago = match ago {
-        0..60 => format!("{ago} s"),
-        _ => format!("{} min", ago / 60),
-    };
-    let tip = format!("{text}, {ago} ago; {} edits in total", a.edits);
+    let tip = totals(a);
     h_flex()
         .id(id)
         .flex_none()
@@ -373,11 +338,49 @@ fn activity(id: (&'static str, usize), a: &Agent, muted: Hsla) -> impl IntoEleme
         .text_xs()
         .text_color(muted)
         .child(Icon::new(icon).xsmall())
-        .child(ago)
+        .child(
+            div()
+                .max_w(px(180.))
+                .truncate()
+                .child(format!("{text} · {}", ago(a))),
+        )
         .child(div().w_1())
-        .child(Icon::new(IconName::SquarePen).xsmall())
-        .child(a.edits.to_string())
+        .child(counts(a))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+}
+
+/// Choices side by side, of which one is chosen.
+fn segmented<V: Copy + PartialEq + 'static>(
+    id: &'static str,
+    choices: &[(V, SharedString)],
+    chosen: V,
+    cx: &mut Context<Editor>,
+    pick: fn(&mut Editor, V, &mut Context<Editor>),
+) -> Div {
+    let back = cx.theme().background;
+    let choices = choices
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, (value, label))| {
+            Button::new((id, i))
+                .ghost()
+                .small()
+                .selected(value == chosen)
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    pick(this, value, cx)
+                }))
+        });
+    let choices: Vec<_> = choices.collect();
+    h_flex()
+        .flex_none()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded_lg()
+        .bg(back)
+        .children(choices)
 }
 
 /// Width and height of a tile, so that `n` of them fill `w` by `h` with the largest pictures.
@@ -477,13 +480,28 @@ impl Editor {
                         this.outdated = true;
                         cx.notify();
                     }
-                    let sending = this.watching == Watching::Backups && this.session.sending();
+                    let sending = this.watching == Watching::Config && this.session.sending();
                     let traffic = match this.watching {
-                        Watching::Users => this.session.traffic_written(),
+                        Watching::Config => this.session.traffic_written(),
                         _ => this.traffic_seen,
                     };
-                    if this.key().is_some_and(|k| this.wants(&k))
+                    let changed = if this.map_shown() {
+                        this.key().is_some_and(|k| this.wants(&k))
+                    } else {
+                        let news = this.news();
+                        let changed = news != this.news;
+                        this.news = news;
+                        changed
+                    };
+                    let slowed = this.sped.is_some_and(|t| t.elapsed() > SPED);
+                    if slowed {
+                        this.sped = None;
+                    }
+                    if changed
+                        || slowed
                         || this.busy()
+                        || this.says() != this.notice.text
+                        || this.stale()
                         || sending != this.was_sending
                         || traffic != this.traffic_seen
                     {
@@ -538,6 +556,16 @@ impl Editor {
             list_height: 0.0,
             grid: Default::default(),
             watching: Watching::Agents,
+            section: Default::default(),
+            unfolded: [false; 2],
+            flown: None,
+            notice: Notice {
+                text: String::new(),
+                since: Instant::now(),
+                gone: true,
+            },
+            sped: None,
+            news: Default::default(),
             copied: false,
             outdated: false,
             _tick: tick,
@@ -580,6 +608,7 @@ impl Editor {
         }
         self.of = dir;
         (self.outline, self.naming) = (None, false);
+        (self.unfolded, self.flown) = ([false; 2], None);
         let to = self.session.destination().unwrap_or_default();
         self.destination_input
             .update(cx, |input, cx| input.set_value(to, window, cx));
@@ -637,19 +666,7 @@ impl Editor {
         let Ok(world) = self.session.world() else {
             return;
         };
-        let w = world.read();
-        let spawn = w
-            .objects
-            .values()
-            .find(|o| &*o.class == "SpawnSphere")
-            .map(|o| o.position());
-        let at = spawn.unwrap_or_default();
-        self.camera = Camera {
-            eye: at + Vec3::new(-60., -90., 55.),
-            at,
-            fov: 60.,
-            flat: None,
-        };
+        self.camera = Camera::start(&world.read());
         self.follow = None;
     }
 
@@ -835,6 +852,60 @@ impl Editor {
         cx.notify();
     }
 
+    fn watch(&mut self, to: Watching, cx: &mut Context<Self>) {
+        (self.watching, self.copied) = (to, false);
+        cx.notify();
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        self.work(cx, |s| s.save().map(|_| ()));
+    }
+
+    fn news(&self) -> News {
+        let rev = self.session.world().ok();
+        let rev = rev.and_then(|w| w.try_read().map(|w| w.rev));
+        let agents = self.session.agents();
+        let agents = agents.into_iter().map(|a| {
+            let seen = a.seen.as_ref().map_or(0, |s| s.number + 1);
+            let rest = a.last.elapsed().as_secs() / 10;
+            (a.name, seen, rest, a.edits as u64)
+        });
+        (rev.unwrap_or(self.news.0), agents.collect())
+    }
+
+    /// A fault of the picture comes before what the project last said.
+    fn says(&self) -> String {
+        let fault = self.session.renderer.fault().map(|f| f.to_string());
+        let fault = fault.or_else(|| self.problem.as_ref().map(ToString::to_string));
+        match fault {
+            Some(fault) if self.session.dir().is_some() => fault,
+            _ => self.session.status(),
+        }
+    }
+
+    /// Whether what is over the window can go. What went wrong stays until it is dismissed.
+    fn stale(&self) -> bool {
+        !self.notice.gone
+            && !self.busy()
+            && self.notice.since.elapsed() > NOTICE
+            && self.problem.is_none()
+            && self.session.renderer.fault().is_none()
+            && !self.notice.text.to_lowercase().contains("failed")
+    }
+
+    fn hear(&mut self) {
+        let says = self.says();
+        if says != self.notice.text {
+            self.notice = Notice {
+                gone: says.is_empty(),
+                text: says,
+                since: Instant::now(),
+            };
+        } else if self.stale() {
+            self.notice.gone = true;
+        }
+    }
+
     fn map_shown(&self) -> bool {
         self.watching == Watching::Map
     }
@@ -898,7 +969,7 @@ impl Editor {
         self.camera.eye += by;
         self.camera.at += by;
         self.moved = Instant::now();
-        self.follow = None;
+        (self.follow, self.flown) = (None, None);
     }
 
     fn dragged(&mut self, to: Point<Pixels>) {
@@ -918,13 +989,16 @@ impl Editor {
         self.camera.at =
             self.camera.eye + Vec3::new(cos * pitch.cos(), sin * pitch.cos(), pitch.sin()) * 10.0;
         self.moved = Instant::now();
-        self.follow = None;
+        (self.follow, self.flown) = (None, None);
     }
 
     fn scrolled(&mut self, by: f32) {
         match &mut self.camera.flat {
             Some(size) => *size = (*size * (1.0 - by * 0.002)).clamp(10.0, 12_000.0),
-            None => self.speed = (self.speed * (1.0 + by * 0.004)).clamp(1.0, 1000.0),
+            None => {
+                self.speed = (self.speed * (1.0 + by * 0.004)).clamp(1.0, 1000.0);
+                self.sped = Some(Instant::now());
+            }
         }
         self.moved = Instant::now();
     }
@@ -940,7 +1014,7 @@ impl Editor {
             },
             None => Camera::above(c.eye.x, c.eye.y, 0.0, 700.0),
         };
-        self.follow = None;
+        (self.follow, self.flown) = (None, None);
     }
 
     /// Where a corner of the outline shows in the picture, in units of the window from its corner.
@@ -1051,6 +1125,18 @@ impl Editor {
         }
     }
 
+    /// A click on an agent: fly to it, a second one to see what it sees from then on, a third to stop.
+    fn visit(&mut self, agent: &Agent) {
+        if self.follow.as_ref() == Some(&agent.name) {
+            (self.follow, self.flown) = (None, None);
+        } else if self.flown.as_ref() == Some(&agent.name) {
+            self.follow = Some(agent.name.clone());
+        } else {
+            self.fly_to(agent);
+            self.flown = Some(agent.name.clone());
+        }
+    }
+
     /// Names of streets, areas and spots over the picture.
     fn place_names(&self, w: f32, h: f32) -> Vec<Label> {
         let Some(world) = self.session.world().ok().filter(|_| self.labelled) else {
@@ -1155,6 +1241,10 @@ impl Editor {
         let theme = cx.theme();
         let (muted, border, card) = (theme.muted_foreground, theme.border, theme.group_box);
         let empty = agents.is_empty();
+        // Where they fit, the tiles stand in the middle.
+        let columns = ((w - GAP) / (tile_w + GAP)).floor().max(1.0) as usize;
+        let rows = agents.len().div_ceil(columns) as f32;
+        let above = ((h - rows * (tile_h + GAP) - GAP) / 2.0).max(0.0);
         let shown: Vec<_> = agents
             .into_iter()
             .enumerate()
@@ -1191,7 +1281,7 @@ impl Editor {
                         h_flex()
                             .flex_none()
                             .h(px(CAPTION))
-                            .px_2()
+                            .px_3()
                             .gap_2()
                             .child(dot(a.color))
                             .child(
@@ -1245,13 +1335,20 @@ impl Editor {
                     .content_start()
                     .justify_center()
                     .p(px(GAP))
+                    .pt(px(GAP + if empty { 0.0 } else { above }))
                     .gap(px(GAP))
                     .children(shown)
                     .when(empty, |d| {
                         d.child(
-                            div()
-                                .text_color(muted)
-                                .child("Nobody is working right now."),
+                            v_flex()
+                                .items_center()
+                                .gap_3()
+                                .pt(px((h / 2.0 - 70.0).max(0.0)))
+                                .child(div().text_lg().child("Nobody is working right now"))
+                                .child(div().text_sm().text_color(muted).child(
+                                    "Connect Claude Code and its view of the map shows up here.",
+                                ))
+                                .child(self.copy_command(self.command(), cx)),
                         )
                     })
                     .overflow_y_scrollbar(),
@@ -1266,12 +1363,10 @@ impl Editor {
             .collect();
         let theme = cx.theme();
         let (muted, border, card) = (theme.muted_foreground, theme.border, theme.group_box);
-        let heading = |t: &'static str| {
-            div()
-                .text_xs()
-                .text_color(muted)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(t)
+        let heading = match cards.len() {
+            0 => "Agents".to_owned(),
+            1 => "1 agent".to_owned(),
+            n => format!("{n} agents"),
         };
         let preview = (396. / cards.len().max(1) as f32).clamp(56., 132.);
         let fit = self.list_height / (preview + CARD_TEXT + GAP);
@@ -1282,7 +1377,11 @@ impl Editor {
             .enumerate()
             .map(|(i, (a, thumb))| {
                 let followed = self.follow.as_ref() == Some(&a.name);
-                let name = a.name.clone();
+                let (_, doing) = sign_of(&a);
+                let tip = format!(
+                    "{doing}; {}. Click to fly there, again to follow.",
+                    totals(&a)
+                );
                 v_flex()
                     .id(("agent", i))
                     .flex_none()
@@ -1297,56 +1396,41 @@ impl Editor {
                     .bg(card)
                     .overflow_hidden()
                     .cursor_pointer()
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .when_some(thumb, |d, t| {
                         d.child(img(t).w_full().h(px(preview)).object_fit(ObjectFit::Cover))
                     })
                     .child(
-                        h_flex()
-                            .p_2()
-                            .gap_2()
-                            .items_start()
+                        v_flex()
+                            .px_2()
+                            .py_1()
                             .child(
-                                v_flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap_1()
-                                    .pt_1()
-                                    .child(dot(a.color))
-                                    .child(
-                                        Button::new(("follow", i))
-                                            .ghost()
-                                            .xsmall()
-                                            .selected(followed)
-                                            .icon(IconName::Crosshair)
-                                            .tooltip("Follow: see what this agent sees")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.follow =
-                                                    match this.follow.as_ref() == Some(&name) {
-                                                        true => None,
-                                                        false => Some(name.clone()),
-                                                    };
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(div().text_sm().truncate().child(a.name.clone()))
+                                h_flex()
+                                    .gap_2()
+                                    .child(dot(a.color).size_2())
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(muted)
+                                            .flex_1()
+                                            .min_w_0()
                                             .truncate()
-                                            .child(purpose_of(&a)),
+                                            .text_sm()
+                                            .child(a.name.clone()),
                                     )
-                                    .child(activity(("doing", i), &a, muted)),
+                                    .child(div().text_xs().text_color(muted).child(ago(&a))),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(
+                                        div().flex_1().min_w_0().truncate().child(purpose_of(&a)),
+                                    )
+                                    .child(counts(&a)),
                             ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.fly_to(&a);
+                        this.visit(&a);
                         cx.notify();
                     }))
             })
@@ -1360,7 +1444,7 @@ impl Editor {
             .border_color(border)
             .p_3()
             .gap_2()
-            .child(heading("AGENTS"))
+            .child(div().text_xs().text_color(muted).child(heading))
             .when(agent_cards.is_empty(), |d| {
                 d.child(
                     div()
@@ -1403,541 +1487,259 @@ impl Editor {
             )
     }
 
-    fn toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let border = cx.theme().border;
+    /// The title bar: the project and its menu, what to look at, and an update that waits.
+    fn header(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
-        let settings = self.session.settings();
         let open = self.session.dir().is_some();
         let unsaved = self.session.unsaved();
-        let minutes = settings.as_ref().map_or(5, |s| s.autosave_minutes);
         let busy = self.busy();
-        let toggle = |id: &'static str, label: &'static str, on: bool| {
-            Button::new(id).small().ghost().selected(on).label(label)
+        let name = self
+            .session
+            .settings()
+            .map_or_else(|| "Agentic BeamNG Maps".into(), |s| s.name);
+        let me = cx.entity();
+        let project = Button::new("project")
+            .ghost()
+            .small()
+            .label(name)
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let (save, config, close) = (me.clone(), me.clone(), me.clone());
+                menu.item(
+                    PopupMenuItem::new("Save")
+                        .disabled(!unsaved)
+                        .on_click(move |_, _, cx| save.update(cx, |this, cx| this.save(cx))),
+                )
+                .item(PopupMenuItem::new("Config").on_click(move |_, _, cx| {
+                    config.update(cx, |this, cx| this.watch(Watching::Config, cx))
+                }))
+                .separator()
+                .item(PopupMenuItem::new("Close project").disabled(busy).on_click(
+                    move |_, window, cx| close.update(cx, |this, cx| this.back(window, cx)),
+                ))
+            });
+        let saved = if unsaved {
+            Button::new("save")
+                .small()
+                .primary()
+                .label("Save")
+                .tooltip("Ctrl+S")
+                .on_click(cx.listener(|this, _, _, cx| this.save(cx)))
+                .into_any_element()
+        } else {
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child("Saved")
+                .into_any_element()
         };
-        let fault = self.session.renderer.fault().map(SharedString::from);
-        let status = match fault.as_ref().or(self.problem.as_ref()) {
-            Some(p) if open => p.to_string(),
-            _ => self.session.status(),
-        };
-        let memory = self.session.renderer.memory().map(|m| {
-            let size = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
-            format!("video memory {}, {} free", size(m.ours), size(m.free))
+        let views = segmented(
+            "watching",
+            &[
+                (Watching::Agents, "Agents".into()),
+                (Watching::Map, "Map".into()),
+            ],
+            self.watching,
+            cx,
+            Self::watch,
+        );
+        let restart = self.outdated.then(|| {
+            Button::new("restart")
+                .small()
+                .primary()
+                .label("Restart to update")
+                .tooltip("A newer version is installed. Saves first; agents can go on right after")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let session = this.session.clone();
+                    this.work(cx, move |_| session.restart())
+                }))
         });
         h_flex()
-            .flex_none()
-            .px_3()
-            .py_2()
-            .gap_2()
-            .border_t_1()
-            .border_color(border)
+            .flex_1()
+            .pr_3()
+            .gap_3()
             .child(
-                Button::new("save")
-                    .small()
-                    .when(unsaved, |b| b.primary())
-                    .disabled(!open || !unsaved)
-                    .icon(IconName::Save)
-                    .label(if unsaved { "Save" } else { "Saved" })
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.work(cx, |s| s.save().map(|_| ()))),
-                    ),
-            )
-            .child(
-                Button::new("duplicate")
-                    .small()
-                    .ghost()
-                    .disabled(!open || busy)
-                    .label("Duplicate")
-                    .tooltip("Go on in a copy of this project; this one stays as last saved")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let name = this.session.name().unwrap_or_default();
-                        this.work(cx, move |s| s.duplicate(&format!("{name} copy")));
-                    })),
-            )
-            .child(
-                Button::new("autosave")
-                    .small()
-                    .ghost()
-                    .disabled(!open)
-                    .label(match minutes {
-                        0 => "Autosave off".to_owned(),
-                        m => format!("Autosave {m} min"),
-                    })
-                    .tooltip("Click for another interval")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let next = AUTOSAVE_CHOICES
-                            .iter()
-                            .find(|m| **m > minutes)
-                            .copied()
-                            .unwrap_or(0);
-                        this.work(cx, move |s| s.set_autosave(next));
-                    })),
-            )
-            .child(
-                Button::new("export")
-                    .small()
-                    .ghost()
-                    .disabled(!open || busy)
-                    .label("Export…")
-                    .tooltip("Write the BeamNG level to a folder")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let level = this.session.settings().map_or("level".into(), |s| s.level);
-                        this.pick_new(level, cx, |this, to, cx| {
-                            this.work(cx, move |s| s.export(&to, None, false).map(|_| ()))
-                        });
-                    })),
-            )
-            .child(
-                div()
+                h_flex()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(status),
+                    .gap_2()
+                    .child(project)
+                    .when(open, |d| d.child(saved)),
             )
-            .children(memory.map(|m| div().flex_none().text_xs().text_color(muted).child(m)))
-            .when(self.outdated, |d| {
-                d.child(
-                    Button::new("restart")
-                        .small()
-                        .primary()
-                        .label("Restart to update")
-                        .tooltip("A newer version is installed. Saves first; agents can go on right after")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let session = this.session.clone();
-                            this.work(cx, move |_| session.restart())
-                        })),
-                )
-            })
-            .when(self.map_shown(), |d| {
-                d.child(
-                toggle("map", "From above", self.camera.flat.is_some()).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.toggle_map();
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                toggle("roads", "Roads", self.roads).on_click(cx.listener(|this, _, _, cx| {
-                    this.roads = !this.roads;
-                    cx.notify();
-                })),
-            )
-            .child(
-                toggle("agents", "Viewpoints", self.viewpoints).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.viewpoints = !this.viewpoints;
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                toggle("edits", "Edits", self.edits).on_click(cx.listener(|this, _, _, cx| {
-                    this.edits = !this.edits;
-                    cx.notify();
-                })),
-            )
-            .child(
-                toggle("labels", "Labels", self.labelled).on_click(cx.listener(|this, _, _, cx| {
-                    this.labelled = !this.labelled;
-                    cx.notify();
-                })),
-            )
-            .child(
-                toggle("draw", "Draw area", self.outline.is_some()).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        if this.outline.is_some() {
-                            this.stop_drawing(window, cx);
-                        } else {
-                            // What is there already is in sight while drawing.
-                            (this.outline, this.labelled) = (Some(vec![]), true);
-                            window.focus(&this.focus, cx);
-                            cx.notify();
-                        }
-                    },
-                )),
-            )
-            .child(
-                toggle("collision", "Collision", self.mode == Mode::Collision).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.mode = if this.mode == Mode::Collision {
-                            Mode::Game
-                        } else {
-                            Mode::Collision
-                        };
-                        cx.notify();
-                    }),
-                ),
-            )
-            })
+            .when(open, |d| d.child(views))
+            .child(h_flex().flex_1().justify_end().children(restart))
     }
 
-    fn switch(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let choice = |id, label, icon, to: Watching| {
-            Button::new(id)
-                .small()
-                .ghost()
-                .selected(self.watching == to)
-                .icon(icon)
-                .label(label)
-                .tooltip("Ctrl+Tab switches between agents and map")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.watching = to;
-                    cx.notify();
-                }))
-        };
-        h_flex()
-            .gap_1()
-            .child(choice(
-                "mode-agents",
-                "Agents",
-                IconName::LayoutGrid,
-                Watching::Agents,
-            ))
-            .child(choice("mode-map", "Map", IconName::Map, Watching::Map))
-            .child(choice(
-                "mode-users",
-                "Users",
-                IconName::Users,
-                Watching::Users,
-            ))
-            .child(choice(
-                "mode-backups",
-                "Backups",
-                IconName::Archive,
-                Watching::Backups,
-            ))
+    fn show(&mut self, layer: usize, on: bool, cx: &mut Context<Self>) {
+        match layer {
+            0 => self.roads = on,
+            1 => self.viewpoints = on,
+            2 => self.edits = on,
+            3 => self.labelled = on,
+            _ => self.mode = if on { Mode::Collision } else { Mode::Game },
+        }
+        cx.notify();
     }
 
-    /// The backups of the open project, and the other computer they go to.
-    fn backups_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let (muted, border) = (theme.muted_foreground, theme.border);
-        let note = |text: String| div().text_sm().text_color(muted).child(text);
-        let name = self.session.name().unwrap_or_default();
-        let busy = self.busy();
-        let sent = self.session.sent();
-        let backups = self.session.backups();
-        let none = backups.is_empty();
-        let state = if self.session.destination().is_none() {
-            "Nothing is sent anywhere yet.".to_owned()
-        } else if self.session.sending() {
-            "Sending…".to_owned()
-        } else if let Some(why) = self.session.send_failed() {
-            format!("Not sent: {why}")
-        } else if let Some(sent) = &sent {
-            match backups.first() == Some(sent) {
-                true => "The newest backup is there.".to_owned(),
-                false => "An older backup is there; the newest is not yet.".to_owned(),
-            }
-        } else {
-            "Nothing of this project is there yet.".to_owned()
-        };
-        let rows = backups.into_iter().enumerate().map(|(i, path)| {
-            let minutes = backup::age(&path).as_secs() / 60;
-            let ago = match minutes {
-                0..60 => format!("{minutes} min ago"),
-                60..1440 => format!("{} h ago", minutes / 60),
-                _ => format!("{} days ago", minutes / 1440),
-            };
-            let when = path.file_name().map_or_else(Default::default, |n| {
-                n.to_string_lossy().replacen('_', " ", 1)
-            });
-            let there = sent.as_ref() == Some(&path);
-            h_flex()
-                .px_2()
-                .py_1()
-                .gap_2()
-                .rounded_md()
-                .border_1()
-                .border_color(border)
-                .child(div().flex_1().text_sm().child(when))
-                .when(there, |d| {
-                    d.child(div().text_xs().text_color(muted).child("on the server"))
-                })
-                .child(div().text_xs().text_color(muted).child(ago))
-                .child(
-                    Button::new(("restore", i))
-                        .ghost()
-                        .xsmall()
-                        .disabled(busy)
-                        .label("Open a copy")
-                        .tooltip("Make a project of its own from this backup; this project stays")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let path = path.clone();
-                            this.work(cx, move |s| s.restore(&path));
-                        })),
-                )
+    /// How the map is looked at, over the picture.
+    fn map_controls(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let from = segmented(
+            "from",
+            &[(false, "3D".into()), (true, "From above".into())],
+            self.camera.flat.is_some(),
+            cx,
+            |this, above, cx| {
+                if above != this.camera.flat.is_some() {
+                    this.toggle_map();
+                    cx.notify();
+                }
+            },
+        );
+        let shown = [
+            self.roads,
+            self.viewpoints,
+            self.edits,
+            self.labelled,
+            self.mode == Mode::Collision,
+        ];
+        let memory = self.session.renderer.memory().map(|m| {
+            let size = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
+            format!("Video memory {}, {} free", size(m.ours), size(m.free))
         });
-        let rows: Vec<_> = rows.collect();
-        div()
-            .id("backups")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .child(
-                v_flex()
-                    .p_6()
-                    .gap_3()
-                    .max_w(px(760.))
-                    .child(div().text_lg().child(format!("Backups of {name}")))
-                    .child(note(
-                        "A backup takes room only for the files that changed since the one before. One is made every hour \
-                         while the map changes. Older ones thin out: one an hour for 4 hours, then one every 2 hours up to \
-                         12, one a day up to a week, and after that one a week."
-                            .into(),
-                    ))
-                    .child(div().text_sm().child("Copy of this project on another computer"))
-                    .child(note(
-                        "For when this disk fails: once a day the newest backup of this project is copied there over SSH, \
-                         in the place of the copy before. It needs rsync on both computers and a login with a key, without a \
-                         password question. Leave empty to send nothing."
-                            .into(),
-                    ))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().w(px(420.)).child(Input::new(&self.destination_input)))
-                            .child(
-                                Button::new("destination")
-                                    .outline()
-                                    .label("Save")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_destination(cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("send")
-                                    .ghost()
-                                    .label("Send now")
-                                    .disabled(self.session.sending())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.session.send_in_background();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(note(state))
-                    .child(
-                        h_flex().child(
-                            Button::new("back-up")
-                                .primary()
-                                .icon(IconName::Archive)
-                                .label("Back up now")
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let session = this.session.clone();
-                                    this.work(cx, move |_| session.backup().map(|_| ()))
-                                })),
-                        ),
-                    )
-                    .when(none, |d| d.child(note("There are none yet.".into())))
-                    .children(rows)
-                    .overflow_y_scrollbar(),
+        let me = cx.entity();
+        let focus = self.focus.clone();
+        let layers = Popover::new("layers")
+            .anchor(Anchor::BottomCenter)
+            .trigger(
+                Button::new("layers-button")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Layers)
+                    .label("Layers"),
             )
-    }
-
-    /// The external users of the open project.
-    fn users_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let (muted, border) = (theme.muted_foreground, theme.border);
-        let (up, down) = (theme.blue, theme.green);
-        let note = |text: String| div().text_sm().text_color(muted).child(text);
-        let name = self.session.name().unwrap_or_default();
-        let traffic = self.session.traffic();
-        let public = self.session.library.public();
-        // Where their agents connect to.
-        let remote = public.url().or_else(|| self.server.remote.clone().ok());
-        let address = match (&self.server.remote, public.url()) {
-            (Err(why), _) => format!("Their MCP server did not start: {why}."),
-            (Ok(local), Some(url)) => {
-                let plain = match public.https {
-                    true => "",
-                    false => " Without HTTPS a token can be read on the way.",
-                };
-                let local = local
-                    .trim_start_matches("http://")
-                    .trim_end_matches("/remote/mcp");
-                format!(
-                    "Their MCP server is {url}, which has to lead to {local} on this computer.{plain}"
-                )
-            }
-            (Ok(local), None) => format!(
-                "Their MCP server is {local}. It can be reached from this computer only. With a tunnel in front of its \
-                 port, give the tunnel's domain name in the project picker."
+            // The keys fly again.
+            .on_open_change(move |open, window, cx| {
+                if !*open {
+                    window.focus(&focus, cx);
+                }
+            })
+            .content(move |_, _, cx| {
+                let names = ["Roads", "Viewpoints", "Edits", "Labels", "Collision view"];
+                let layers = names.into_iter().enumerate().map(|(i, name)| {
+                    let me = me.clone();
+                    Checkbox::new(("layer", i))
+                        .label(name)
+                        .checked(shown[i])
+                        .on_click(move |on, _, cx| me.update(cx, |this, cx| this.show(i, *on, cx)))
+                });
+                let theme = cx.theme();
+                v_flex()
+                    .w(px(220.))
+                    .gap_2()
+                    .children(layers)
+                    .children(memory.clone().map(|m| {
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(m)
+                    }))
+            });
+        let draw = Button::new("draw")
+            .ghost()
+            .small()
+            .icon(IconName::Pentagon)
+            .label("Draw area")
+            .selected(self.outline.is_some())
+            .on_click(cx.listener(|this, _, window, cx| {
+                if this.outline.is_some() {
+                    this.stop_drawing(window, cx);
+                } else {
+                    // What is there already is in sight while drawing.
+                    (this.outline, this.labelled) = (Some(vec![]), true);
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }
+            }));
+        let how = match self.camera.flat {
+            Some(size) => format!("Drag to move · scroll to zoom · {size:.0} m high"),
+            None => format!(
+                "Drag to look · WASD, Q and E to fly · Shift faster · scroll: {:.0} m/s · at ({:.0}, {:.0}, {:.0})",
+                self.speed, self.camera.eye.x, self.camera.eye.y, self.camera.eye.z
             ),
         };
-        let users = self.session.users();
-        let problem = users.as_ref().err().map(|e| note(format!("{e:#}")));
-        let users = users.unwrap_or_default();
-        let nobody = users.is_empty();
-        let rows = users.into_iter().enumerate().map(|(i, user)| {
-            let days = now().saturating_sub(user.since) / 86_400;
-            let since = match days {
-                0 => "token made today".to_owned(),
-                1 => "token made yesterday".to_owned(),
-                n => format!("token made {n} days ago"),
-            };
-            let (again, gone) = (user.name.clone(), user.name.clone());
-            let graph = traffic_graph(traffic.get(&user.name), (up, down), muted);
-            let copy = |id: &'static str, label: &'static str, text: String| {
-                Button::new((id, i))
-                    .xsmall()
-                    .outline()
-                    .icon(IconName::Copy)
-                    .label(label)
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
-                    })
-            };
-            let token = match user.token {
-                Some(token) => {
-                    let command = remote.as_ref().map(|at| {
-                        format!(
-                            "claude mcp add --transport http beamng-maps {at} --header \"Authorization: Bearer {token}\""
-                        )
-                    });
-                    v_flex()
-                        .gap_2()
-                        .child(div().text_xs().child(token.clone()))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(copy("copy-token", "Copy the token", token))
-                                .children(command.map(|c| {
-                                    copy("copy-command", "Copy the Claude Code command", c)
-                                })),
-                        )
-                }
-                None => v_flex().child(note(
-                    "This token was made before tokens were kept, so it cannot be shown. New token gives one that can; \
-                     the old one then stops working."
-                        .into(),
-                )),
-            };
-            let about = v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(Icon::new(IconName::User).small())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .child(user.name),
-                        )
-                        .child(div().text_xs().text_color(muted).child(since))
-                        .child(
-                            Button::new(("renew", i))
-                                .ghost()
-                                .xsmall()
-                                .label("New token")
-                                .tooltip("The old token stops working")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Err(e) = this.session.renew_user(&again) {
-                                        this.session.say(format!("Failed: {e:#}"));
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new(("remove", i))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::X)
-                                .tooltip("Remove; their token stops working at once")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Err(e) = this.session.remove_user(&gone) {
-                                        this.session.say(format!("Failed: {e:#}"));
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(token);
-            h_flex()
-                .p_3()
-                .gap_4()
-                .items_start()
-                .rounded_md()
-                .border_1()
-                .border_color(border)
-                .child(about)
-                .child(graph)
-        });
-        let rows: Vec<_> = rows.collect();
+        let help = Button::new("help")
+            .ghost()
+            .small()
+            .icon(IconName::CircleQuestionMark)
+            .tooltip(how);
+        let theme = cx.theme();
+        let (background, border) = (theme.background, theme.border);
         div()
-            .id("users")
-            .flex_1()
-            .min_w_0()
-            .h_full()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_3()
+            .flex()
+            .justify_center()
             .child(
-                v_flex()
-                    .p_6()
-                    .gap_3()
-                    .max_w(px(960.))
-                    .child(div().text_lg().child(format!("External users of {name}")))
-                    .child(note(
-                        "Each of them can let agents work on this project, and on no other, while it is open here. They \
-                         cannot read or write files on this computer, export or switch projects. What they build is part \
-                         of your map: look at it before you play it. Beside each is what they sent and received on the last \
-                         three days they were active."
-                            .into(),
-                    ))
-                    .child(note(address))
-                    .children(problem)
-                    .when(nobody, |d| d.child(note("There are none yet.".into())))
-                    .children(rows)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().w(px(280.)).child(Input::new(&self.name_input)))
-                            .child(
-                                Button::new("add-user")
-                                    .primary()
-                                    .icon(IconName::UserPlus)
-                                    .label("Add user")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_user(window, cx)
-                                    })),
-                            ),
-                    )
-                    .overflow_y_scrollbar(),
+                h_flex()
+                    .occlude()
+                    // Clicks here are not for the map below.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .p_1()
+                    .gap_1()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .bg(background)
+                    .shadow_lg()
+                    .child(from)
+                    .child(div().w(px(1.)).h_5().mx_1().bg(border))
+                    .child(layers)
+                    .child(draw)
+                    .child(help),
             )
     }
 
-    fn server_line(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn notice(&self, bottom: Pixels, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.notice.gone {
+            return None;
+        }
         let theme = cx.theme();
-        let text = self.server.admin.clone();
-        let command = format!("claude mcp add --transport http beamng-maps {text}");
-        h_flex()
-            .gap_2()
-            .text_xs()
-            .child(div().size_2().rounded_full().bg(theme.success))
-            .child(div().text_color(theme.muted_foreground).child(text))
-            .child(
-                Button::new("copy")
-                    .ghost()
-                    .xsmall()
-                    .icon(if self.copied {
-                        IconName::Check
-                    } else {
-                        IconName::Copy
-                    })
-                    .tooltip("Copy the command that connects Claude Code")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
-                        this.copied = true;
-                        cx.notify();
-                    })),
-            )
+        let (background, border) = (theme.background, theme.border);
+        let dismiss = Button::new("dismiss")
+            .ghost()
+            .xsmall()
+            .icon(IconName::X)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.notice.gone = true;
+                cx.notify();
+            }));
+        Some(
+            h_flex()
+                .absolute()
+                .left_3()
+                .bottom(bottom)
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .max_w(px(460.))
+                .items_start()
+                .gap_2()
+                .pl_3()
+                .pr_1()
+                .py_1()
+                .rounded_lg()
+                .border_1()
+                .border_color(border)
+                .bg(background)
+                .shadow_lg()
+                .text_xs()
+                .child(div().min_w_0().py_0p5().child(self.notice.text.clone()))
+                .child(dismiss),
+        )
     }
 
     fn viewport(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2012,6 +1814,9 @@ impl Editor {
                 )
         });
         let drawing = self.outline.is_some() && !self.naming;
+        let speed = self.sped.map(|_| format!("{:.0} m/s", self.speed));
+        let controls = (!empty).then(|| self.map_controls(cx));
+        let notice = self.notice(px(64.), cx);
         div()
             .id("viewport")
             .relative()
@@ -2056,17 +1861,20 @@ impl Editor {
                         .child("click the corners · click the first one or Enter to finish · Backspace removes one · Esc stops"),
                 )
             })
-            .when(!empty, |d| {
-                d.child(div().absolute().right_3().top_2().text_xs().text_color(rgba(0xffffffa0)).child(
-                    match self.camera.flat {
-                        Some(size) => format!("drag to move · scroll to zoom · {size:.0} m high"),
-                        None => format!(
-                            "drag to look · WASD, Q and E to fly · Shift faster · scroll: {:.0} m/s · ({:.0}, {:.0}, {:.0})",
-                            self.speed, self.camera.eye.x, self.camera.eye.y, self.camera.eye.z
-                        ),
-                    },
-                ))
-            })
+            .children(speed.map(|speed| {
+                div()
+                    .absolute()
+                    .right_3()
+                    .top_2()
+                    .px_2()
+                    .rounded_md()
+                    .bg(rgba(0x000000b0))
+                    .text_xs()
+                    .text_color(white())
+                    .child(speed)
+            }))
+            .children(controls)
+            .children(notice)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, window, cx| {
@@ -2114,23 +1922,17 @@ impl Render for Editor {
         self.step(window);
         self.follow_agent();
         self.tell_view();
+        self.hear();
         if self.map_shown() {
             self.request_picture(cx);
         }
         let theme = cx.theme();
         let (background, foreground) = (theme.background, theme.foreground);
-        let title = match self.session.settings() {
-            Some(s) => format!("Agentic BeamNG Maps · {}", s.name),
-            None => "Agentic BeamNG Maps".into(),
-        };
-        let back = Button::new("back")
-            .ghost()
-            .small()
-            .icon(IconName::ArrowLeft)
-            .label("Back")
-            .tooltip("Close this project and choose another")
-            .disabled(self.busy())
-            .on_click(cx.listener(|this, _, window, cx| this.back(window, cx)));
+        let header = self.header(cx);
+        // Over the map it is part of the picture, above what is at the bottom there.
+        let notice = (!self.map_shown())
+            .then(|| self.notice(px(12.), cx))
+            .flatten();
         v_flex()
             .size_full()
             .bg(background)
@@ -2141,10 +1943,12 @@ impl Render for Editor {
                 let flying =
                     ["w", "a", "s", "d", "q", "e"].contains(&k.key.to_lowercase().as_str());
                 // There the letters are typed into a name.
-                let typing = (matches!(this.watching, Watching::Users | Watching::Backups)
-                    && this.session.dir().is_some())
+                let typing = (this.watching == Watching::Config && this.session.dir().is_some())
                     || this.naming;
                 let drawing = this.map_shown() && this.outline.is_some();
+                if this.watching == Watching::Config && k.key == "escape" {
+                    return this.watch(Watching::Map, cx);
+                }
                 if drawing && k.key == "escape" {
                     return this.stop_drawing(window, cx);
                 }
@@ -2166,43 +1970,32 @@ impl Render for Editor {
                     this.keys.insert(k.key.to_lowercase());
                     cx.notify();
                 } else if k.key == "s" && k.modifiers.secondary(cx) {
-                    this.work(cx, |s| s.save().map(|_| ()));
+                    this.save(cx);
                 } else if k.key == "tab" && k.modifiers.control {
-                    this.watching = match this.watching {
+                    let to = match this.watching {
                         Watching::Map => Watching::Agents,
-                        Watching::Agents | Watching::Users | Watching::Backups => Watching::Map,
+                        Watching::Agents | Watching::Config => Watching::Map,
                     };
-                    cx.notify();
+                    this.watch(to, cx);
                 }
             }))
             .on_key_up(cx.listener(|this, e: &KeyUpEvent, _, cx| {
                 this.keys.remove(&e.keystroke.key.to_lowercase());
                 cx.notify();
             }))
+            .child(TitleBar::new().child(header))
             .child(
-                TitleBar::new().child(
-                    h_flex()
-                        .flex_1()
-                        .justify_between()
-                        .pr_3()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(back)
-                                .child(div().text_sm().child(title)),
-                        )
-                        .when(self.session.dir().is_some(), |d| d.child(self.switch(cx)))
-                        .child(self.server_line(cx)),
-                ),
+                h_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .map(|d| match self.watching {
+                        Watching::Map => d.child(self.sidebar(cx)).child(self.viewport(cx)),
+                        Watching::Config => d.child(self.config_view(cx)),
+                        Watching::Agents => d.child(self.overview(cx)),
+                    })
+                    .children(notice),
             )
-            .child(h_flex().flex_1().min_h_0().items_start().map(|d| {
-                match (self.map_shown(), self.watching) {
-                    (true, _) => d.child(self.sidebar(cx)).child(self.viewport(cx)),
-                    (false, Watching::Users) => d.child(self.users_view(cx)),
-                    (false, Watching::Backups) => d.child(self.backups_view(cx)),
-                    (false, _) => d.child(self.overview(cx)),
-                }
-            }))
-            .child(self.toolbar(cx))
     }
 }

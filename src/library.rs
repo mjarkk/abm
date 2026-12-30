@@ -66,8 +66,13 @@ impl Public {
 
     /// Where external users connect to; None without a domain.
     pub fn url(&self) -> Option<String> {
+        Some(format!("{}remote/mcp", self.web_url()?))
+    }
+
+    /// Where they look around in a browser.
+    pub fn web_url(&self) -> Option<String> {
         let scheme = if self.https { "https" } else { "http" };
-        (!self.domain.is_empty()).then(|| format!("{scheme}://{}/remote/mcp", self.domain))
+        (!self.domain.is_empty()).then(|| format!("{scheme}://{}/", self.domain))
     }
 }
 

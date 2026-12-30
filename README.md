@@ -86,7 +86,8 @@ reached from the same computer. For Claude Code:
 claude mcp add --transport http beamng-maps http://127.0.0.1:47800/mcp
 ```
 
-Any other client that speaks MCP over streamable HTTP works too.
+The window has this command too, under **Config** → **Connect agent**. Any other client that speaks MCP over streamable HTTP
+works too.
 
 > [!WARNING]
 > `/mcp` has no password. Any program on your computer can use it while it runs. Never put a tunnel or proxy in front of
@@ -130,8 +131,9 @@ and then its map shows no areas.
 
 ### External users
 
-Under **Users** in the window you make external users of the open project. Each gets a token, shown under their name, and
-connects to a second server:
+Under **Config** → **External users** in the window you make external users of the open project (**Config** is in the menu of
+the project name, top left). Each gets a token, which **Copy command** puts in the command for them, and connects to a second
+server:
 
 ```sh
 claude mcp add --transport http beamng-maps http://127.0.0.1:47801/remote/mcp --header "Authorization: Bearer <token>"
@@ -141,7 +143,7 @@ claude mcp add --transport http beamng-maps http://127.0.0.1:47801/remote/mcp --
 - They cannot read or write files on your computer, export, switch projects, or see what you look at. So they cannot add
   pictures of their own as textures yet.
 - Their pictures are WebP, about half to two thirds the size of the JPEG your own agents get.
-- **New token** and the cross next to a user end the old access at once.
+- **New token** and **Remove user**, under **⋯** beside a user, end the old access at once.
 - They make and write to models, roads, water, lights and spawn points only, and set no fields that hold scripts or
   name files. Other objects, such as triggers, they may only move or delete: BeamNG runs what some of them hold.
 - Their scripts run in a process of their own, which ends after 10 seconds or past 4 GB of memory (macOS holds only the
@@ -166,13 +168,31 @@ the tools they work while the project is open:
 coordinates; 24 bytes) and 32 bit indices, all little-endian. The head lists the parts with their materials. Send the `ETag`
 back as `If-None-Match` to get a square only when it changed.
 
+#### Web view
+
+External users can also look around in a browser: the same address as their MCP server without `remote/mcp`, such as
+`http://127.0.0.1:47801/`. They fill in their token, or paste the whole `claude mcp add` command. The page looks and
+works like the window: fly through the map, see what every agent sees and follow one, show roads, edits, labels and
+collision. **Places** searches the names on the map, **Changes** lists what was done last. What you look at yourself
+does not show there, not even when an agent of yours looks along.
+
+The map stays on your computer: it draws what they look at and sends pictures only. While they move that is video, up to
+60 pictures a second (10 while BeamNG runs), and when they stop one sharp picture of up to 1920 x 1080, about 650 KB. A browser that cannot
+show H.264, or a page that is opened over plain HTTP from another computer, gets fewer and smaller pictures instead. Without **Live pictures** (under **Layers**), or when nobody is at work, no pictures are sent while they sit still. With it, a
+change on the map or an agent that looks elsewhere gives a new picture at most every 10 seconds, for five minutes after
+they last touched anything.
+
+All of them together get at most 2000 KB a second of your upload (16 megabits). Those who move at the same time share
+it, and the video gets smaller as each one's share does. After a quiet time up to four seconds' worth may go out at once.
+There is no limit to the total. The pictures of external users' agents are not part of this limit.
+
 Beside each user the window shows what they sent and received on the last three days they were active. It counts what
 the requests and answers hold, without HTTP headers, so a tunnel reports a little more. It is kept in `traffic.json` of
 the project.
 
 That server listens on this computer only too. To reach it from elsewhere, put a tunnel (for example Cloudflare Tunnel)
 in front of port 47801, and only that port. Give its domain name in the project picker, and say whether it is protected
-over HTTPS: the address and the command you give your users then use that name. There is no web interface yet.
+over HTTPS: the address and the command you give your users then use that name. The tunnel carries the web view as well.
 
 ### BeamNG limits
 
@@ -194,6 +214,10 @@ or one with too many slots, on its own:
 
 - Models are left out of the level file. A script of the level creates those near the camera and deletes those far away,
   nearest first until about 55 million triangles or 6,000 material slots are loaded.
+- **Models that stand on the map once are joined** per square of 128 to 1024 m, so that a material takes one slot there
+  instead of one in every piece. Materials that are equal but for their name count as one, and a material with more than
+  5,000 triangles in a piece stays apart. Nothing gets simpler sooner than it did. The project itself keeps its pieces.
+- The status that agents ask for says at which place the least is loaded around a car, and up to how many metres.
 - **Beyond that a far view stands in:** for each square of 256 m the ground as flat tiles and what stands on it as boxes,
   on a grid of 4 m, in the average colours of the materials. Objects under 8 m across and leaves that one sees through
   are not in it, so those appear only nearby.
@@ -201,30 +225,33 @@ or one with too many slots, on its own:
   game builds its collision from meshes made for this; the script then deletes them, which frees their memory. When a
   mission or the editor rebuilds the collision, the game pauses for some seconds while the script restores it. Those
   meshes have to fit in the game's memory by themselves.
-- Named objects, signals, glowing lamps, lights, roads and water stay in the level file.
+- Named objects, signals, glowing lamps, lights, roads and water stay in the level file. Of a large piece with glass that
+  lights up at night only that glass stays.
 - The first load is slow and driving may stutter: the game compiles each model the first time it sees it.
 - **For a slower computer:** `settings/agentic_stream.json` in the game's user folder with `{"detail": 0.6}` (0.3 to 1.2)
   loads less. The script writes what takes long to `beamng.log`, under `agentic_stream`.
 
-Import reads such a level back as it was. `export --all-at-once` writes every object into the level file, for tools that
-work on the level before the game gets it; `stream` then splits their result.
+Import reads such a level back as it was: for that the pieces are in its folder too, which the game never reads.
+`export --all-at-once` writes every object into the level file, for tools that work on the level before the game gets it;
+`stream` then splits their result.
 
 ## Using the window
 
 | To | Do this |
 |---|---|
-| Choose a project | Click it in the first window, or press Enter for the one opened last. **Back**, top left, closes it and returns there |
+| Choose a project | Click it in the first window, or press Enter for the one opened last. **Close project**, in the menu of its name, returns there |
 | Look around | Drag |
 | Fly | W A S D, Q down, E up, Shift for faster, wheel for speed |
-| Switch between agents and map | **Agents** shows what every agent sees, side by side; click one to follow it on the map. **Map** is the map with the agents beside it. Ctrl+Tab switches |
+| Switch between agents and map | **Agents** shows what every agent sees, side by side; click one to follow it on the map. **Map** is the map with the agents beside it: click one to fly there, again to follow it. Ctrl+Tab switches |
 | Look from above | **From above**; drag to move, wheel to zoom |
-| Show overlays | **Roads**, **Viewpoints**, **Edits**, **Labels**, **Collision** |
+| Show overlays | **Layers**, at the bottom of the map: Roads, Viewpoints, Edits, Labels, Collision view |
 | Mark an area | **Draw area**, click the corners, give it a name; see [Labels](#labels) |
-| Save | **Save** or Ctrl+S (macOS: Cmd+S); also every 5 minutes and on closing. Click **Autosave** for another interval |
+| Save | **Save**, top left, or Ctrl+S (macOS: Cmd+S); also every 5 minutes and on closing |
+| Change settings | **Config**, in the menu of the project name; Escape or **Done** goes back. Under **Project**: the autosave interval, a duplicate and export |
 
 In the first window, **Import** makes a project from a level folder and only reads that folder, **Add folder** copies an
-existing project folder into the list, and the cross next to a project removes it. **Duplicate**, in the window of a
-project, goes on in a copy.
+existing project folder into the list, and the cross next to a project removes it. **Duplicate project**, under **Config** →
+**Project**, goes on in a copy.
 
 Every setting belongs to its project: the autosave interval, external users and the folder on another computer for
 backups. A duplicate or an opened backup starts without the last two.
@@ -237,8 +264,8 @@ this move there when the window first starts, under the name of their folder.
 
 A backup is a whole copy of a project, in which the files that did not change are the same files as in the backup before
 (hard links), so only what changed takes room. The window makes one every hour while the map changes, and agents make one
-before a large change (`project` with `do: "backup"`). They are in `backups/` beside the projects; **Backups** in the window
-lists them, and **Open a copy** makes a project of its own from one.
+before a large change (`project` with `do: "backup"`). They are in `backups/` beside the projects; **Config** → **Backups** in the
+window lists them, and **Open a copy** makes a project of its own from one.
 
 Older backups thin out, each time a new one is made:
 
@@ -274,7 +301,7 @@ The program is made to run beside the game:
 
 A Mac with Apple silicon has one memory for everything. There the same numbers go for what is free of that.
 
-The bottom line of the window and `project` with `do: "status"` show what is in use.
+The list under **Layers** and `project` with `do: "status"` show what is in use.
 
 ## Command line
 

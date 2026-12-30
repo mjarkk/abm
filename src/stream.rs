@@ -3,6 +3,8 @@
 //! deletes those far away. The game builds their collision from meshes of its own when the level starts, and those are then
 //! deleted too, for it keeps what it built. Beyond what is loaded, simple models of [`crate::far`] stand in.
 //!
+//! Slots run out long before the memory does, so what stands on the map once is joined per square, by [`crate::join`].
+//!
 //! Everything this adds to a level is in [`FOLDER`] and [`GROUP`], and import undoes it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -12,17 +14,18 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use glam::{Affine3A, Mat3, Vec3};
+use glam::{Affine3A, Mat3, Vec2, Vec3};
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 
 use crate::build;
 use crate::dae;
 use crate::far;
+use crate::join::{self, Joined, Member, Same};
 use crate::labels;
 use crate::level::{Level, MANIFEST, persistent_id, read_object, write_object};
 use crate::model::{
-    COLLISION_DETAIL, Material, Object, Part, Shape, Vertex, World, pack_normal, unpack_normal,
+    COLLISION_DETAIL, Fnv, Material, Object, Part, Shape, Vertex, World, pack_normal, unpack_normal,
 };
 
 pub const FOLDER: &str = "art/agentic_stream";
@@ -62,12 +65,44 @@ impl Default for Budget {
 const SOLID_CELL: f32 = 512.0;
 /// Vertices of one node of a model; the game counts them with 16 bits.
 const NODE: usize = 60_000;
-/// Objects up to this many metres across are small things, only seen from nearby.
-const SMALL_THING: f32 = 8.0;
-/// Metres of a square whose small things are loaded together, and what their distance counts as.
-const NEAR_UNIT: (f32, f32) = (128.0, 2.0);
-/// The same for the rest. Each of these squares has a far view that stands in for it until it is loaded.
-const FAR_UNIT: (f32, f32) = (256.0, 0.8);
+/// Squares whose objects are loaded together.
+struct Grid {
+    /// Metres.
+    side: f32,
+    /// What the distance to it counts as.
+    weight: f32,
+    /// Metres across of the largest objects in it.
+    widest: f32,
+}
+
+/// Small things, only seen from nearby, apart from the rest. What is much wider than a square would have all else in that
+/// square loaded from afar, so it goes in squares of its own. All but the first have a far view that stands in for them.
+const GRIDS: [Grid; 4] = [
+    Grid {
+        side: 128.0,
+        weight: 2.0,
+        widest: 8.0,
+    },
+    Grid {
+        side: 256.0,
+        weight: 0.8,
+        widest: 320.0,
+    },
+    Grid {
+        side: 512.0,
+        weight: 0.8,
+        widest: 640.0,
+    },
+    Grid {
+        side: 1024.0,
+        weight: 0.8,
+        widest: f32::MAX,
+    },
+];
+const SMALL_THINGS: usize = 0;
+const LARGER: usize = 1;
+/// Triangles of a far view, about: for the numbers without the meshes.
+const FAR_VIEW: u64 = 9_000;
 /// Fields of an object that the game reads only to draw it or to hit it. Anything else may be looked up by a script of
 /// the game when the level starts, so such an object stays in the level file.
 const PLAIN: [&str; 8] = [
@@ -81,14 +116,25 @@ const PLAIN: [&str; 8] = [
     "instanceColor2",
 ];
 const NIGHT: [&str; 2] = ["nightEmissive", "nightEmissiveColor"];
+/// What a copy of a model gives those of its materials that ask for it; see [`tinted`].
+const TINT: [&str; 6] = [
+    "useInstanceRenderData",
+    "instanceColor",
+    "instanceColor1",
+    "instanceColor2",
+    NIGHT[0],
+    NIGHT[1],
+];
 
-pub struct Plan {
+pub struct Plan<'a> {
     /// Objects that leave the level file.
     pub streamed: HashSet<u64>,
     /// Path in the level -> content: the data, the script, the materials and so on.
     pub files: Vec<(&'static str, Vec<u8>)>,
     /// Models that this adds, each under its path in the level: the collision of the streamed objects, and the far view.
     pub shapes: Vec<Shape>,
+    /// More of them, that are only made when they are written.
+    pub joined: Vec<Joined<'a>>,
     /// The objects of those, lines of `items.level.json` in [`GROUP`].
     pub lines: String,
 }
@@ -107,19 +153,19 @@ fn cost(shape: &Shape) -> (u64, u64) {
 }
 
 /// Materials that change with the fields of each copy, such as lamp glass that lights up at night.
-fn glowing(world: &World) -> HashSet<&str> {
-    let lit = |m: &&Arc<Material>| {
+fn tinted(world: &World) -> HashSet<&str> {
+    let asks = |m: &&Arc<Material>| {
         let json: Value = serde_json::from_str(&m.json).unwrap_or_default();
         json["Stages"].as_array().into_iter().flatten().any(|s| {
-            ["instanceEmissive", "instanceDiffuse"]
-                .iter()
-                .any(|k| s[k] == Value::Bool(true))
+            let on = |k: &&str| s[*k] == Value::Bool(true);
+            ["instanceEmissive", "instanceDiffuse"].iter().any(on)
+                || s["colorPaletteMap"].is_string()
         })
     };
     world
         .materials
         .values()
-        .filter(lit)
+        .filter(asks)
         .map(|m| m.name.as_str())
         .collect()
 }
@@ -159,47 +205,363 @@ fn around(o: &Object, shape: &Shape) -> (Vec3, Vec3) {
     crate::model::bounds(corners)
 }
 
-fn streams(o: &Object, shape: &Shape, glow: &HashSet<&str>, roads: &[(Vec3, Vec3, f32)]) -> bool {
+#[derive(Clone, Copy, PartialEq)]
+enum Moves {
+    No,
+    All,
+    /// The game looks for what lights up at night when the level starts: that stays, the rest does not.
+    AllButLit,
+}
+
+/// `alone`: no other object has this model.
+fn moves(
+    o: &Object,
+    shape: &Shape,
+    alone: bool,
+    tinted: &HashSet<&str>,
+    roads: &[(Vec3, Vec3, f32)],
+) -> Moves {
     if &*o.class != "TSStatic" || !o.name.is_empty() {
-        return false;
+        return Moves::No;
     }
     let fields = o.fields();
-    let lights_up = shape.materials().iter().any(|m| glow.contains(*m));
-    let plain = |k: &str| PLAIN.contains(&k) || (!lights_up && NIGHT.contains(&k));
-    if !fields.keys().all(|k| plain(k)) {
-        return false;
+    let at_night = |k: &str| NIGHT.contains(&k);
+    if !fields.keys().all(|k| PLAIN.contains(&&**k) || at_night(k)) {
+        return Moves::No;
     }
+    let materials = shape.materials();
+    let lit = materials.iter().filter(|m| tinted.contains(**m)).count();
+    let how = match lit > 0 && fields.keys().any(|k| at_night(k)) {
+        false => Moves::All,
+        true if alone && shape.billboard.is_none() && lit < materials.len() => Moves::AllButLit,
+        true => return Moves::No,
+    };
     if fields.get("decalType").and_then(Value::as_str) == Some("None") || roads.is_empty() {
-        return true;
+        return how;
     }
     let (min, max) = around(o, shape);
-    !roads.iter().any(|(a, b, half)| {
+    let under_a_road = roads.iter().any(|(a, b, half)| {
         a.x.min(b.x) - half <= max.x
             && a.x.max(b.x) + half >= min.x
             && a.y.min(b.y) - half <= max.y
             && a.y.max(b.y) + half >= min.y
-    })
+    });
+    match under_a_road {
+        true => Moves::No,
+        false => how,
+    }
+}
+
+/// A model that export makes, and the object whose colours it has when it has any.
+struct Made<'a> {
+    model: Joined<'a>,
+    like: Option<&'a Object>,
 }
 
 struct Unit<'a> {
     low: [f32; 2],
     high: [f32; 2],
-    shapes: Vec<usize>,
-    /// Lines of a level file, as the script creates them.
-    lines: String,
+    corner: [f64; 2],
+    /// All that is in it, as it is on the map.
     objects: Vec<(&'a Object, &'a Shape)>,
+    /// Of those, what is placed as it is.
+    whole: Vec<(&'a Object, &'a Shape)>,
+    joined: Vec<Made<'a>>,
 }
 
-impl Default for Unit<'_> {
-    fn default() -> Self {
-        Self {
+/// Number in [`GRIDS`] and the square in it.
+type Place = (usize, i32, i32);
+
+/// What is loaded by distance, without a mesh made.
+struct Division<'a> {
+    streamed: HashSet<u64>,
+    /// Models that the level file keeps.
+    staying: HashSet<&'a str>,
+    units: BTreeMap<Place, Unit<'a>>,
+    /// Parts of streamed objects that the level file keeps, with the corner that they are placed at.
+    lit: Vec<(Made<'a>, [f64; 2])>,
+}
+
+fn in_square(o: &Object, corner: [f64; 2]) -> Affine3A {
+    let mut at = o.transform();
+    // Before rounding: the city is wide.
+    let [x, y, z] = o.pos;
+    at.translation = Vec3::new((x - corner[0]) as f32, (y - corner[1]) as f32, z as f32).into();
+    at
+}
+
+/// Some materials of one object as models of their own. `what` keeps their names apart.
+fn part<'a>(what: &str, member: Member<'a>, same: &Same) -> Vec<Joined<'a>> {
+    let mut h = Fnv(4);
+    h.write(member.shape.name.as_bytes());
+    let name = format!("{FOLDER}/{what}_{:016x}", h.0);
+    let members = [member];
+    let groups = join::groups(&members, same);
+    let models = groups.iter().flat_map(|g| g.models(&name, &members, same));
+    models.collect()
+}
+
+/// None when all of the map can be loaded at once.
+fn divide<'a>(world: &'a World, budget: Budget) -> Option<Division<'a>> {
+    let shape_of = |o: &Object| o.shape.as_ref().and_then(|s| world.shapes.get(s));
+    let mut copies: HashMap<&str, usize> = HashMap::new();
+    for s in world.objects.values().filter_map(|o| shape_of(o)) {
+        *copies.entry(&s.name).or_default() += 1;
+    }
+    let all = copies.keys().map(|s| cost(&world.shapes[*s]));
+    let (triangles, slots) = all.fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
+    if triangles <= budget.whole && slots <= budget.slots {
+        return None;
+    }
+
+    let tinted = tinted(world);
+    let roads = painted_roads(world);
+    let same = join::same(world);
+    let (mut streamed, mut staying) = (HashSet::new(), HashSet::new());
+    let mut units: BTreeMap<Place, (Unit, Vec<Moves>)> = BTreeMap::new();
+    for o in world.objects.values() {
+        let Some(shape) = shape_of(o) else { continue };
+        let how = moves(o, shape, copies[&*shape.name] == 1, &tinted, &roads);
+        if how == Moves::No {
+            staying.insert(&*shape.name);
+            continue;
+        }
+        streamed.insert(o.id);
+        let (min, max) = around(o, shape);
+        let middle = (min + max) / 2.0;
+        let across = (max.x - min.x).max(max.y - min.y);
+        let grid = GRIDS.iter().position(|g| across <= g.widest);
+        let grid = grid.unwrap_or(GRIDS.len() - 1);
+        let side = GRIDS[grid].side;
+        let square = [middle.x, middle.y].map(|v| (v / side).floor() as i32);
+        let new = || Unit {
             low: [f32::MAX; 2],
             high: [f32::MIN; 2],
-            shapes: vec![],
-            lines: String::new(),
+            corner: square.map(|v| f64::from(v) * f64::from(side)),
             objects: vec![],
+            whole: vec![],
+            joined: vec![],
+        };
+        let (unit, hows) = units
+            .entry((grid, square[0], square[1]))
+            .or_insert_with(|| (new(), vec![]));
+        for i in 0..2 {
+            unit.low[i] = unit.low[i].min(min[i]);
+            unit.high[i] = unit.high[i].max(max[i]);
+        }
+        unit.objects.push((o, shape));
+        hows.push(how);
+    }
+    if streamed.is_empty() {
+        return None;
+    }
+
+    let known = |all: &[&str]| all.iter().all(|m| world.materials.contains_key(*m));
+    type Finished<'a> = (Place, Unit<'a>, Vec<(Made<'a>, [f64; 2])>);
+    let finished: Vec<Finished> = units
+        .into_par_iter()
+        .map(|((grid, x, y), (mut unit, hows))| {
+            let (mut members, mut from, mut lit) = (vec![], vec![], vec![]);
+            for (&(o, shape), how) in unit.objects.iter().zip(hows) {
+                let all = shape.materials();
+                if copies[&*shape.name] > 1 || shape.billboard.is_some() || !known(&all) {
+                    unit.whole.push((o, shape));
+                    continue;
+                }
+                let at = in_square(o, unit.corner);
+                let member = |materials| Member {
+                    shape,
+                    at,
+                    materials,
+                };
+                let has_tint = o.fields().keys().any(|k| TINT.contains(&&**k));
+                let (own, rest): (Vec<_>, Vec<_>) = all
+                    .iter()
+                    .copied()
+                    .partition(|m| has_tint && tinted.contains(*m));
+                let (heavy, light): (Vec<_>, Vec<_>) =
+                    rest.into_iter().partition(|m| join::is_heavy(shape, m));
+                if [&own, &heavy].iter().any(|l| l.len() == all.len()) {
+                    unit.whole.push((o, shape));
+                    continue;
+                }
+                let own = part("tint", member(own), &same).into_iter();
+                let own = own.map(|model| Made {
+                    model,
+                    like: Some(o),
+                });
+                match how {
+                    Moves::AllButLit => lit.extend(own.map(|m| (m, unit.corner))),
+                    _ => unit.joined.extend(own),
+                }
+                let heavy = part("own", member(heavy), &same).into_iter();
+                unit.joined
+                    .extend(heavy.map(|model| Made { model, like: None }));
+                if !light.is_empty() {
+                    from.push((o, shape, light.len() == all.len()));
+                    members.push(member(light));
+                }
+            }
+            let name = format!("{FOLDER}/join_{}_{x}_{y}", GRIDS[grid].side);
+            for group in join::groups(&members, &same) {
+                match (&group.members[..], from[group.members[0]]) {
+                    // Nothing to join it with.
+                    ([_], (o, shape, true)) => unit.whole.push((o, shape)),
+                    _ => {
+                        let models = group.models(&name, &members, &same).into_iter();
+                        unit.joined
+                            .extend(models.map(|model| Made { model, like: None }));
+                    }
+                }
+            }
+            ((grid, x, y), unit, lit)
+        })
+        .collect();
+    let mut out = Division {
+        streamed,
+        staying,
+        units: BTreeMap::new(),
+        lit: vec![],
+    };
+    for (place, unit, lit) in finished {
+        out.units.insert(place, unit);
+        out.lit.extend(lit);
+    }
+    Some(out)
+}
+
+/// What the game holds as long as it holds each of these, and what each unit takes of them.
+struct Costs {
+    fixed: (u64, u64),
+    shapes: Vec<(u64, u64)>,
+    units: Vec<Vec<usize>>,
+}
+
+impl Division<'_> {
+    fn costs(&self, world: &World) -> Costs {
+        let mut shapes = vec![];
+        let mut known: HashMap<&str, usize> = HashMap::new();
+        let mut units = vec![];
+        for unit in self.units.values() {
+            let mut own = vec![];
+            for (_, shape) in &unit.whole {
+                let index = *known.entry(&shape.name).or_insert_with(|| {
+                    // What an object of the level file uses is loaded anyway.
+                    shapes.push(match self.staying.contains(&*shape.name) {
+                        true => (0, 0),
+                        false => cost(shape),
+                    });
+                    shapes.len() - 1
+                });
+                own.push(index);
+            }
+            own.sort_unstable();
+            own.dedup();
+            for m in &unit.joined {
+                own.push(shapes.len());
+                shapes.push((m.model.triangles, m.model.slots));
+            }
+            units.push(own);
+        }
+        let staying = self.staying.iter().filter_map(|s| world.shapes.get(*s));
+        let lit = self.lit.iter().map(|(m, _)| &m.model);
+        let fixed = staying
+            .map(|s| cost(s))
+            .chain(lit.map(|m| (m.triangles, m.slots)))
+            .fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
+        Costs {
+            fixed,
+            shapes,
+            units,
         }
     }
+}
+
+/// How much of a map the game has loaded around a car.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    /// Material slots of the whole map once export has joined what it can. Never loaded at once.
+    pub slots: u64,
+    /// Where the least is loaded, and up to how many metres from there everything is.
+    pub fullest: Vec2,
+    pub reach: f32,
+    /// What there is no more room for: material slots, or else triangles.
+    pub by_slots: bool,
+}
+
+/// Metres: with less than this loaded around a car, the simple far view is close enough to be ugly.
+const CLOSE: f32 = 400.0;
+
+impl std::fmt::Display for Room {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if self.reach < CLOSE {
+            f.write_str("WARNING: ")?;
+        }
+        write!(
+            f,
+            "the game loads this map by distance, and export joins its models to {} material slots. At the fullest place, \
+             ({:.0}, {:.0}), everything within {:.0} m of a car is loaded and beyond that the far view is seen; {} run out first",
+            self.slots,
+            self.fullest.x,
+            self.fullest.y,
+            self.reach,
+            match self.by_slots {
+                true => "material slots",
+                false => "triangles",
+            }
+        )
+    }
+}
+
+/// None for a map that is loaded at once.
+pub fn room(world: &World, budget: Budget) -> Option<Room> {
+    let division = divide(world, budget)?;
+    let mut costs = division.costs(world);
+    let views = division.units.keys().filter(|k| k.0 != SMALL_THINGS);
+    let views = views.count() as u64;
+    costs.fixed = (costs.fixed.0 + views * FAR_VIEW, costs.fixed.1 + views);
+    let units: Vec<(&Place, &Unit)> = division.units.iter().collect();
+    let loaded = |at: Vec2| -> Option<(f32, bool)> {
+        // As the script of the game does it.
+        let mut order: Vec<(f32, usize)> = units
+            .iter()
+            .enumerate()
+            .map(|(i, ((grid, ..), u))| {
+                let off = (Vec2::from(u.low) - at).max(at - Vec2::from(u.high));
+                (off.max(Vec2::ZERO).length() * GRIDS[*grid].weight, i)
+            })
+            .collect();
+        order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut triangles, mut slots) = costs.fixed;
+        let mut there = vec![false; costs.shapes.len()];
+        for (rank, i) in order {
+            for &s in &costs.units[i] {
+                if !std::mem::replace(&mut there[s], true) {
+                    triangles += costs.shapes[s].0;
+                    slots += costs.shapes[s].1;
+                }
+            }
+            if triangles > budget.triangles || slots > budget.slots {
+                return Some((rank / GRIDS[LARGER].weight, slots > budget.slots));
+            }
+        }
+        None
+    };
+    let least = units
+        .par_iter()
+        .filter(|(place, _)| place.0 == LARGER)
+        .filter_map(|(_, u)| {
+            let at = (Vec2::from(u.low) + Vec2::from(u.high)) / 2.0;
+            let (reach, by_slots) = loaded(at)?;
+            Some((reach, by_slots, at))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    Some(Room {
+        slots: costs.fixed.1 + costs.shapes.iter().map(|s| s.1).sum::<u64>(),
+        fullest: least.2,
+        reach: least.0,
+        by_slots: least.1,
+    })
 }
 
 /// Triangles in world space less the corner of their square, per material.
@@ -371,104 +733,49 @@ fn probes(solids: &[(Shape, Vec3)]) -> Vec<[f32; 3]> {
 }
 
 /// How a level is split, or nothing when all of it can be loaded at once. `root` is the folder with its pictures.
-pub fn plan(world: &World, level: &str, root: &Path, budget: Budget) -> Option<Plan> {
-    let shape_of = |o: &Object| o.shape.as_ref().and_then(|s| world.shapes.get(s));
-    let used: BTreeMap<&str, (u64, u64)> = world
-        .objects
-        .values()
-        .filter_map(|o| shape_of(o))
-        .map(|s| (&*s.name, cost(s)))
-        .collect();
-    let (triangles, slots) = used.values().fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
-    if triangles <= budget.whole && slots <= budget.slots {
-        return None;
-    }
+pub fn plan<'a>(world: &'a World, level: &str, root: &Path, budget: Budget) -> Option<Plan<'a>> {
+    let division = divide(world, budget)?;
+    let Costs {
+        mut fixed,
+        shapes,
+        units: used,
+    } = division.costs(world);
 
-    let glow = glowing(world);
-    let roads = painted_roads(world);
-    let moving: Vec<(&Object, &Arc<Shape>)> = world
-        .objects
-        .values()
-        .filter_map(|o| Some((&**o, shape_of(o)?)))
-        .filter(|(o, s)| streams(o, s, &glow, &roads))
-        .collect();
-    if moving.is_empty() {
-        return None;
-    }
-    let streamed: HashSet<u64> = moving.iter().map(|(o, _)| o.id).collect();
-    let staying: HashSet<&str> = world
-        .objects
-        .values()
-        .filter(|o| !streamed.contains(&o.id))
-        .filter_map(|o| shape_of(o))
-        .map(|s| &*s.name)
-        .collect();
-
-    let (mut groups, mut shapes): (Vec<&str>, Vec<(u64, u64)>) = (vec![], vec![]);
-    let (mut group_at, mut shape_at) = (HashMap::new(), HashMap::new());
-    let mut units: BTreeMap<(i32, i32, bool), Unit> = BTreeMap::new();
+    let mut groups: Vec<&str> = vec![];
+    let mut group_at = HashMap::new();
     let mut solids: BTreeMap<(i32, i32), Solid> = BTreeMap::new();
     let mut originals = vec![];
-    for &(o, shape) in &moving {
-        let (min, max) = around(o, shape);
-        let middle = (min + max) / 2.0;
-        let small = (max.x - min.x).max(max.y - min.y) <= SMALL_THING;
-        let square = |edge: f32| {
-            (
-                (middle.x / edge).floor() as i32,
-                (middle.y / edge).floor() as i32,
-            )
-        };
-        let (x, y) = square(if small { NEAR_UNIT.0 } else { FAR_UNIT.0 });
-        let unit = units.entry((x, y, small)).or_default();
-        for i in 0..2 {
-            unit.low[i] = unit.low[i].min(min[i]);
-            unit.high[i] = unit.high[i].max(max[i]);
-        }
-        let shape_index = *shape_at.entry(&*shape.name).or_insert_with(|| {
-            // What an object of the level file uses is loaded anyway.
-            shapes.push(match staying.contains(&*shape.name) {
-                true => (0, 0),
-                false => cost(shape),
-            });
-            shapes.len() - 1
-        });
-        if !unit.shapes.contains(&shape_index) {
-            unit.shapes.push(shape_index);
-        }
-        unit.objects.push((o, shape));
-        let mut line = write_object(world, level, o);
+    for &(o, shape) in division.units.values().flat_map(|u| &u.objects) {
         let group_index = *group_at.entry(&*o.group).or_insert_with(|| {
             groups.push(&o.group);
             groups.len() - 1
         });
-        let mut original = line.clone();
+        let mut original = write_object(world, level, o);
         original.insert("_group".into(), group_index.into());
         originals.push(Value::Object(original));
-        line.remove("persistentId");
-        // The folder that the script makes for them, and no collision: that is loaded already.
-        line.insert("__parent".into(), "agentic_stream_loaded".into());
-        line.insert("collisionType".into(), "None".into());
-        line.insert("decalType".into(), "None".into());
-        unit.lines += &format!("{}\n", Value::Object(line));
 
-        let (x, y) = square(SOLID_CELL);
+        let (min, max) = around(o, shape);
+        let square = |v: f32| (v / 2.0 / SOLID_CELL).floor() as i32;
+        let (x, y) = (square(min.x + max.x), square(min.y + max.y));
         let corner = Vec3::new(x as f32, y as f32, 0.0) * SOLID_CELL;
         solids.entry((x, y)).or_default().add(o, shape, corner);
     }
 
     let mut lines = String::new();
-    let mut place = |name: String, path: &str, corner: Vec3, collision: &str| {
-        let line = json!({
+    let mut place = |name: String, path: &str, corner: Vec3, more: Value| {
+        let mut line = json!({
             "class": "TSStatic",
             "name": name,
             "__parent": "agentic_stream",
             "persistentId": persistent_id(path),
             "position": corner.to_array(),
             "shapeName": format!("/levels/{level}/{path}"),
-            "collisionType": collision,
+            "collisionType": "None",
             "decalType": "None",
         });
+        if let (Some(line), Value::Object(more)) = (line.as_object_mut(), more) {
+            line.extend(more);
+        }
         lines += &format!("{line}\n");
         line
     };
@@ -480,48 +787,84 @@ pub fn plan(world: &World, level: &str, root: &Path, budget: Budget) -> Option<P
             let shape = solid.shape(&path)?;
             let corner = Vec3::new(x as f32, y as f32, 0.0) * SOLID_CELL;
             let name = format!("agentic_stream_solid_{x}_{y}");
-            objects.push(place(name, &path, corner, "Collision Mesh"));
+            let hit = json!({"collisionType": "Collision Mesh"});
+            objects.push(place(name, &path, corner, hit));
             Some((shape, corner))
         })
         .collect();
+    let tint = |o: &Object| {
+        let mut fields = o.fields();
+        fields.retain(|k, _| TINT.contains(&&**k));
+        Value::Object(fields)
+    };
+    let mut joined = vec![];
+    for (n, (made, corner)) in division.lit.into_iter().enumerate() {
+        let corner = Vec3::new(corner[0] as f32, corner[1] as f32, 0.0);
+        let name = format!("agentic_stream_lit_{n}");
+        place(
+            name,
+            &made.model.name,
+            corner,
+            made.like.map_or(json!({}), tint),
+        );
+        joined.push(made.model);
+    }
 
     let looks = far::looks(world, root);
-    let views: Vec<Option<(Shape, Vec3)>> = units
+    let views: Vec<Option<(Shape, Vec3)>> = division
+        .units
         .par_iter()
-        .map(|(&(x, y, small), unit)| {
-            let corner = Vec3::new(x as f32, y as f32, 0.0) * FAR_UNIT.0;
-            let path = format!("{FOLDER}/far_{x}_{y}.dae");
-            let shape = (!small).then(|| far::view(&path, &unit.objects, &looks, corner))?;
-            Some((shape?, corner))
+        .map(|(&(grid, x, y), unit)| {
+            let corner = Vec3::new(unit.corner[0] as f32, unit.corner[1] as f32, 0.0);
+            let path = match grid {
+                SMALL_THINGS => return None,
+                LARGER => format!("{FOLDER}/far_{x}_{y}.dae"),
+                _ => format!("{FOLDER}/far_{x}_{y}_{}.dae", GRIDS[grid].side),
+            };
+            Some((far::view(&path, &unit.objects, &looks, corner)?, corner))
         })
         .collect();
 
-    let mut fixed = staying
-        .iter()
-        .filter_map(|s| used.get(s))
-        .fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
     let mut added = vec![];
-    let units: Vec<Value> = units
-        .into_iter()
-        .zip(views)
-        .map(|(((x, y, small), u), view)| {
-            let mut unit = json!({
-                "box": [u.low[0], u.low[1], u.high[0], u.high[1]],
-                "weight": if small { NEAR_UNIT.1 } else { FAR_UNIT.1 },
-                "shapes": u.shapes,
-                "count": u.objects.len(),
-                "lines": u.lines,
+    let mut units = vec![];
+    let all = division.units.into_iter().zip(views).zip(used);
+    for ((((grid, ..), u), view), used) in all {
+        let mut own = String::new();
+        let count = u.joined.len() + u.whole.len();
+        for made in u.joined {
+            let mut line = json!({
+                "class": "TSStatic",
+                "position": [u.corner[0], u.corner[1], 0.0],
+                "shapeName": format!("/levels/{level}/{}", made.model.name),
             });
-            if let Some((shape, corner)) = view {
-                let name = format!("agentic_stream_far_{x}_{y}");
-                place(name.clone(), &shape.name, corner, "None");
-                unit["far"] = name.into();
-                fixed = (fixed.0 + cost(&shape).0, fixed.1 + 1);
-                added.push(shape);
+            if let (Some(line), Some(Value::Object(more))) =
+                (line.as_object_mut(), made.like.map(tint))
+            {
+                line.extend(more);
             }
-            unit
-        })
-        .collect();
+            own += &streamed_line(line);
+            joined.push(made.model);
+        }
+        for (o, _) in u.whole {
+            own += &streamed_line(Value::Object(write_object(world, level, o)));
+        }
+        let mut unit = json!({
+            "box": [u.low[0], u.low[1], u.high[0], u.high[1]],
+            "weight": GRIDS[grid].weight,
+            "shapes": used,
+            "count": count,
+            "lines": own,
+        });
+        if let Some((shape, corner)) = view {
+            let file = shape.name.rsplit('/').next().unwrap_or_default();
+            let name = format!("agentic_stream_{}", file.trim_end_matches(".dae"));
+            place(name.clone(), &shape.name, corner, json!({}));
+            unit["far"] = name.into();
+            fixed = (fixed.0 + cost(&shape).0, fixed.1 + 1);
+            added.push(shape);
+        }
+        units.push(unit);
+    }
     let data = json!({
         "version": 1,
         "level": level,
@@ -566,7 +909,7 @@ pub fn plan(world: &World, level: &str, root: &Path, budget: Budget) -> Option<P
         .write_to(&mut picture, image::ImageFormat::Png)
         .expect("a picture in memory");
     Some(Plan {
-        streamed,
+        streamed: division.streamed,
         files: vec![
             (DATA, data.to_string().into()),
             (OBJECTS, originals.to_string().into()),
@@ -579,8 +922,21 @@ pub fn plan(world: &World, level: &str, root: &Path, budget: Budget) -> Option<P
             .map(|(shape, _)| shape)
             .chain(added)
             .collect(),
+        joined,
         lines,
     })
+}
+
+/// An object as the script of the game creates it: in the folder that the script makes for them, and without collision,
+/// for that is loaded already.
+fn streamed_line(mut line: Value) -> String {
+    if let Some(line) = line.as_object_mut() {
+        line.remove("persistentId");
+        line.insert("__parent".into(), "agentic_stream_loaded".into());
+        line.insert("collisionType".into(), "None".into());
+        line.insert("decalType".into(), "None".into());
+    }
+    format!("{line}\n")
 }
 
 /// The line of the scene tree for [`GROUP`].
@@ -697,6 +1053,12 @@ pub fn split(folder: &Path, budget: Budget, progress: &(dyn Fn(String) + Sync)) 
     for shape in &plan.shapes {
         new.push((shape.name.to_string(), dae::write(shape).into()));
     }
+    fs::create_dir_all(folder.join(FOLDER))?;
+    plan.joined.par_iter().try_for_each(|j| {
+        fs::write(folder.join(&j.name), dae::write(&j.shape()))
+            .with_context(|| format!("cannot write {}", j.name))
+    })?;
+    let joined: Vec<String> = plan.joined.into_iter().map(|j| j.name).collect();
     new.extend(
         plan.files
             .into_iter()
@@ -712,7 +1074,7 @@ pub fn split(folder: &Path, budget: Budget, progress: &(dyn Fn(String) + Sync)) 
     if let Ok(b) = fs::read(folder.join(MANIFEST)) {
         let mut manifest: Value = serde_json::from_slice(&b)?;
         if let Some(files) = manifest["files"].as_object_mut() {
-            for (name, _) in new {
+            for name in new.into_iter().map(|n| n.0).chain(joined) {
                 files.insert(name, "split".into());
             }
         }
@@ -942,6 +1304,97 @@ mod tests {
         export_with(&w, &project, &out, "l", None).unwrap();
         assert_eq!(lines(&out, ALL), 45);
         assert!(!out.join(DATA).exists());
+        fs::remove_dir_all(top).ok();
+    }
+
+    /// Night glass and what else a copy tints stay apart; walls beside each other become one model.
+    #[test]
+    fn what_stands_there_once_is_joined_and_comes_back_apart() {
+        let (top, project) = folders("join");
+        let mut w = row();
+        // Two that are near each other, and one of them with a lamp in it that lights up at night.
+        let shape = |name: &str, materials: &[&str]| {
+            let mut mesh = build::Mesh::default();
+            for m in materials {
+                let one = model(name, m);
+                let corner = |i: usize| one.vertices()[i];
+                let list = vec![[corner(0), corner(1), corner(2)]; 3];
+                mesh.triangles.insert((2, (*m).to_owned()), list);
+            }
+            mesh.into_shape(name.into(), None, None)
+        };
+        let like = w.objects.values().find(|o| o.pos[0] == 40.0).unwrap();
+        let like = (**like).clone();
+        for (name, x, materials, extra) in [
+            ("art/x/plain.dae", 3000.0, &["wall"][..], json!({})),
+            (
+                "art/x/lit.dae",
+                3004.0,
+                &["wall", "lamp"],
+                json!({"nightEmissive": "1", "instanceColor": "1 0.5 0 1"}),
+            ),
+        ] {
+            w.shapes
+                .insert(name.into(), Arc::new(shape(name, materials)));
+            let id = w.new_id();
+            let mut o = like.clone();
+            (o.id, o.pos[0], o.scale) = (id, x, None);
+            (o.shape, o.extra) = (Some(name.into()), extra.to_string());
+            w.objects.insert(id, Arc::new(o));
+        }
+        let out = top.join("out");
+        let done = export_with(&w, &project, &out, "l", Some(SMALL)).unwrap();
+        assert_eq!(done.streamed, 44);
+
+        let data: Value = serde_json::from_slice(&fs::read(out.join(DATA)).unwrap()).unwrap();
+        let units = data["units"].as_array().unwrap();
+        let near = |u: &&Value| u["lines"].as_str().unwrap().contains("/join_128_23_0_");
+        let unit = units.iter().find(near).unwrap();
+        assert_eq!(
+            (
+                unit["count"].as_u64(),
+                unit["shapes"].as_array().map(Vec::len)
+            ),
+            (Some(1), Some(1))
+        );
+        let line: Value = serde_json::from_str(unit["lines"].as_str().unwrap().trim()).unwrap();
+        assert!(line.get("nightEmissive").is_none());
+        let path = line["shapeName"]
+            .as_str()
+            .unwrap()
+            .replace("/levels/l/", "");
+        let joined = dae::read("j", &fs::read_to_string(out.join(path)).unwrap()).unwrap();
+        assert_eq!(
+            (joined.materials(), joined.triangles()),
+            (vec!["wall"], 3 + 3)
+        );
+
+        let kept = fs::read_to_string(out.join(GROUP).join("items.level.json")).unwrap();
+        let lit = kept
+            .lines()
+            .find(|l| l.contains("agentic_stream_lit_0"))
+            .unwrap();
+        let lit: Value = serde_json::from_str(lit).unwrap();
+        assert_eq!(
+            (&lit["nightEmissive"], &lit["instanceColor"]),
+            (&json!("1"), &json!("1 0.5 0 1"))
+        );
+        let path = lit["shapeName"].as_str().unwrap().replace("/levels/l/", "");
+        let glass = dae::read("g", &fs::read_to_string(out.join(path)).unwrap()).unwrap();
+        assert_eq!(glass.materials(), ["lamp"]);
+        assert_eq!(
+            glass.min.x + lit["position"][0].as_f64().unwrap() as f32,
+            joined.max.x + line["position"][0].as_f64().unwrap() as f32 - 2.0
+        );
+
+        comes_back(&w, &out, &top.join("again"));
+        // The same again writes nothing.
+        let again = export_with(&w, &project, &out, "l", Some(SMALL)).unwrap();
+        assert_eq!((again.written, again.removed), (0, 0));
+
+        let room = room(&w, SMALL).unwrap();
+        assert!(!room.by_slots && room.reach < 1000.0, "{room}");
+        assert!(super::room(&w, Budget::default()).is_none());
         fs::remove_dir_all(top).ok();
     }
 
